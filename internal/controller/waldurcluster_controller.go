@@ -126,8 +126,6 @@ func (r *WaldurClusterReconciler) calculateLimits(ctx context.Context, offering 
 }
 
 func (r *WaldurClusterReconciler) submitTenantCreationOrder(ctx context.Context, offering *waldurclient.PublicOfferingDetails, project *waldurclient.Project, dc infrastructurev1beta2.DatacenterSpec) (*waldurclient.OrderDetails, error) {
-	orderType := waldurclient.Create
-
 	subnetCidr := "192.168.42.0/24" // TODO: make configurable for multiple tenants
 	tenantName := fmt.Sprintf("%s-%s", *offering.Slug, *project.Name)
 	rawAttrs := waldurclient.OpenStackTenantCreateOrderAttributes{
@@ -145,6 +143,11 @@ func (r *WaldurClusterReconciler) submitTenantCreationOrder(ctx context.Context,
 	if err != nil {
 		return nil, errors.Wrap(err, "unable to calculate tenant resource limits")
 	}
+	// The order API takes limits as numbers; the quotas themselves are whole units.
+	orderLimits := make(map[string]float64, len(limits))
+	for name, value := range limits {
+		orderLimits[name] = float64(value)
+	}
 
 	plans := *offering.Plans
 	plan := plans[0] // TODO: select a plan based on user input
@@ -152,12 +155,11 @@ func (r *WaldurClusterReconciler) submitTenantCreationOrder(ctx context.Context,
 	acceptingTermsOfService := true
 
 	orderPayload := waldurclient.MarketplaceOrdersCreateJSONRequestBody{
-		Type:                    &orderType,
 		Offering:                *offering.Url,
 		Project:                 *project.Url,
 		Plan:                    planUrl,
 		Attributes:              &attrs,
-		Limits:                  &limits,
+		Limits:                  &orderLimits,
 		AcceptingTermsOfService: &acceptingTermsOfService,
 	}
 
@@ -381,7 +383,7 @@ func (r *WaldurClusterReconciler) reconcileDelete(ctx context.Context, waldurClu
 		}
 
 		// If there's an active termination order, refresh order + tenant state and wait
-		if tenant.Order != nil && tenant.Order.Type == waldurclient.Terminate && !isOrderTerminal(tenant.Order.State) {
+		if tenant.Order != nil && tenant.Order.Type == waldurclient.RequestTypesTerminate && !isOrderTerminal(tenant.Order.State) {
 			if err := r.refreshTenant(ctx, &tenant); err != nil {
 				log.Error(err, "Unable to refresh tenant during termination", "offering", offeringSlug)
 			}
@@ -391,7 +393,7 @@ func (r *WaldurClusterReconciler) reconcileDelete(ctx context.Context, waldurClu
 		}
 
 		// Tenant is fully terminated once its order is done
-		if tenant.Order != nil && tenant.Order.Type == waldurclient.Terminate && tenant.Order.State == waldurclient.OrderStateDone {
+		if tenant.Order != nil && tenant.Order.Type == waldurclient.RequestTypesTerminate && tenant.Order.State == waldurclient.OrderStateDone {
 			continue
 		}
 

@@ -181,7 +181,7 @@ func submitTerminationOrder(ctx context.Context, waldur waldurclient.ClientWithR
 
 	return &infrastructurev1beta2.WaldurOrder{
 		Uuid:                    resp.JSON200.OrderUuid.String(),
-		Type:                    waldurclient.Terminate,
+		Type:                    waldurclient.RequestTypesTerminate,
 		State:                   waldurclient.OrderStatePendingProvider,
 		MarketplaceResourceUuid: marketplaceResourceUuid,
 	}, nil
