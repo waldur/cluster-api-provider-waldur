@@ -4,11 +4,11 @@ go 1.26.1
 
 require (
 	github.com/google/uuid v1.6.0
-	github.com/oapi-codegen/runtime v1.4.0
+	github.com/oapi-codegen/runtime v1.5.0
 	github.com/onsi/ginkgo/v2 v2.27.2
 	github.com/onsi/gomega v1.38.2
 	github.com/pkg/errors v0.9.1
-	github.com/waldur/go-client v0.0.0-20260412234910-e7815bae9ed2
+	github.com/waldur/go-client v0.0.0-20261125111043-5fce13c76f6e
 	go.yaml.in/yaml/v3 v3.0.4
 	k8s.io/api v0.35.0
 	k8s.io/apimachinery v0.35.3

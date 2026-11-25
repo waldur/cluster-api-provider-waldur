@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	openapitypes "github.com/oapi-codegen/runtime/types"
 	"github.com/pkg/errors"
 	infrastructurev1beta2 "github.com/waldur/cluster-api-provider-waldur/api/v1beta2"
 	vaultpkg "github.com/waldur/cluster-api-provider-waldur/internal/vault"
@@ -49,6 +50,13 @@ func ptrStr(s *string) string {
 		return "<nil>"
 	}
 	return *s
+}
+
+func ptrUUID(u *openapitypes.UUID) string {
+	if u == nil {
+		return "<nil>"
+	}
+	return u.String()
 }
 
 // WaldurMachineReconciler reconciles a WaldurMachine object
@@ -302,14 +310,14 @@ func (r *WaldurMachineReconciler) buildOrderPayload(
 	if err != nil {
 		return waldurclient.MarketplaceOrdersCreateJSONRequestBody{}, errors.Wrap(err, "unable to get parent offering")
 	}
-	log.Info("[DEV] tenant offering", "name", ptrStr(parentOffering.Name), "uuid", parentOffering.Uuid, "url", ptrStr(parentOffering.Url))
+	log.Info("[DEV] tenant offering", "name", ptrStr(parentOffering.Name), "uuid", ptrUUID(parentOffering.Uuid), "url", ptrStr(parentOffering.Url))
 
 	subresourceOffering, err := r.getVMOffering(ctx, tenant.MarketplaceResourceUuid)
 	if err != nil {
 		return waldurclient.MarketplaceOrdersCreateJSONRequestBody{}, errors.Wrap(err, "unable to get VM subresource offering")
 	}
 
-	log.Info("[DEV] Subresource VM offering", "uuid", subresourceOffering.Uuid)
+	log.Info("[DEV] Subresource VM offering", "uuid", ptrUUID(subresourceOffering.Uuid))
 
 	offering, err := getOfferingByUUID(ctx, r.Waldur, *subresourceOffering.Uuid)
 	if err != nil {
@@ -342,7 +350,7 @@ func (r *WaldurMachineReconciler) buildOrderPayload(
 
 	defaultSecGroupName := "default"
 	for _, sg := range securityGroups {
-		log.Info("[DEV] security group", "name", ptrStr(sg.Name), "url", ptrStr(sg.Url), "tenantName", ptrStr(sg.TenantName), "tenantUuid", sg.TenantUuid)
+		log.Info("[DEV] security group", "name", ptrStr(sg.Name), "url", ptrStr(sg.Url), "tenantName", ptrStr(sg.TenantName), "tenantUuid", ptrUUID(sg.TenantUuid))
 		if sg.Url != nil && *sg.Name == defaultSecGroupName {
 			sgRequests = append(sgRequests, waldurclient.OpenStackSecurityGroupHyperlinkRequest{Url: *sg.Url})
 		}
@@ -394,10 +402,8 @@ func (r *WaldurMachineReconciler) buildOrderPayload(
 		return waldurclient.MarketplaceOrdersCreateJSONRequestBody{}, errors.Wrap(err, "unable to build order attributes")
 	}
 
-	orderType := waldurclient.Create
 	acceptingTermsOfService := true
 	payload := waldurclient.MarketplaceOrdersCreateJSONRequestBody{
-		Type:                    &orderType,
 		Offering:                *offering.Url,
 		Project:                 *projects[0].Url,
 		Attributes:              &attrs,
@@ -483,7 +489,7 @@ func (r *WaldurMachineReconciler) reconcileDelete(ctx context.Context, waldurMac
 
 	// Termination in flight — poll
 	if waldurMachine.Status.Order != nil &&
-		waldurMachine.Status.Order.Type == waldurclient.Terminate &&
+		waldurMachine.Status.Order.Type == waldurclient.RequestTypesTerminate &&
 		!isOrderTerminal(waldurMachine.Status.Order.State) {
 		if err := r.refreshVM(ctx, waldurMachine); err != nil {
 			log.Error(err, "Unable to refresh VM during termination", "machine", waldurMachine.Name)
@@ -496,7 +502,7 @@ func (r *WaldurMachineReconciler) reconcileDelete(ctx context.Context, waldurMac
 
 	// Termination done — remove finalizer
 	if waldurMachine.Status.Order != nil &&
-		waldurMachine.Status.Order.Type == waldurclient.Terminate &&
+		waldurMachine.Status.Order.Type == waldurclient.RequestTypesTerminate &&
 		waldurMachine.Status.Order.State == waldurclient.OrderStateDone {
 		log.Info("VM terminated, removing finalizer", "machine", waldurMachine.Name)
 		controllerutil.RemoveFinalizer(waldurMachine, machineFinalizer)
