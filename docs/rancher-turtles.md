@@ -245,7 +245,7 @@ so Kubernetes can create the pod, the controller exits immediately when `WALDUR_
 ```bash
 kubectl create secret generic waldur-api-secret \
   --namespace <namespace> \
-  --from-literal=URL=https://waldur.example.com/api/ \
+  --from-literal=URL=https://waldur.example.com \
   --from-literal=TOKEN=<waldur-api-token>
 ```
 
