@@ -21,64 +21,101 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	infrastructurev1beta2 "github.com/waldur/cluster-api-provider-waldur/api/v1beta2"
 )
 
+// The reconciler under test has a zero-value Waldur client and no Vault client,
+// so any call to either would panic. These specs cover the paths that must not
+// reach Waldur.
 var _ = Describe("WaldurMachine Controller", func() {
-	Context("When reconciling a resource", func() {
-		const resourceName = "test-resource"
+	const resourceName = "test-machine"
 
-		ctx := context.Background()
+	ctx := context.Background()
+	key := types.NamespacedName{Name: resourceName, Namespace: "default"}
 
-		typeNamespacedName := types.NamespacedName{
-			Name:      resourceName,
-			Namespace: "default", // TODO(user):Modify as needed
+	newReconciler := func() *WaldurMachineReconciler {
+		return &WaldurMachineReconciler{
+			Client: k8sClient,
+			Scheme: k8sClient.Scheme(),
 		}
-		waldurmachine := &infrastructurev1beta2.WaldurMachine{}
+	}
 
-		BeforeEach(func() {
-			By("creating the custom resource for the Kind WaldurMachine")
-			err := k8sClient.Get(ctx, typeNamespacedName, waldurmachine)
-			if err != nil && errors.IsNotFound(err) {
-				resource := &infrastructurev1beta2.WaldurMachine{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      resourceName,
-						Namespace: "default",
-					},
-					// TODO(user): Specify other spec details if needed.
-				}
-				Expect(k8sClient.Create(ctx, resource)).To(Succeed())
-			}
-		})
+	reconcileOnce := func() reconcile.Result {
+		GinkgoHelper()
+		result, err := newReconciler().Reconcile(ctx, reconcile.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
+		return result
+	}
 
-		AfterEach(func() {
-			// TODO(user): Cleanup logic after each test, like removing the resource instance.
-			resource := &infrastructurev1beta2.WaldurMachine{}
-			err := k8sClient.Get(ctx, typeNamespacedName, resource)
-			Expect(err).NotTo(HaveOccurred())
+	BeforeEach(func() {
+		resource := &infrastructurev1beta2.WaldurMachine{
+			ObjectMeta: metav1.ObjectMeta{Name: resourceName, Namespace: "default"},
+			Spec: infrastructurev1beta2.WaldurMachineSpec{
+				OfferingSlug: "test-offering",
+				NodeType:     infrastructurev1beta2.WorkerNode,
+				Flavor:       "m1.medium",
+				Image:        "ubuntu-24.04",
+			},
+		}
+		Expect(k8sClient.Create(ctx, resource)).To(Succeed())
+	})
 
-			By("Cleanup the specific resource instance WaldurMachine")
-			Expect(k8sClient.Delete(ctx, resource)).To(Succeed())
-		})
-		It("should successfully reconcile the resource", func() {
-			By("Reconciling the created resource")
-			controllerReconciler := &WaldurMachineReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
-			}
+	AfterEach(func() {
+		resource := &infrastructurev1beta2.WaldurMachine{}
+		if err := k8sClient.Get(ctx, key, resource); apierrors.IsNotFound(err) {
+			return
+		}
+		controllerutil.RemoveFinalizer(resource, machineFinalizer)
+		Expect(client.IgnoreNotFound(k8sClient.Update(ctx, resource))).To(Succeed())
+		Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, resource))).To(Succeed())
+		Eventually(func() bool {
+			return apierrors.IsNotFound(k8sClient.Get(ctx, key, &infrastructurev1beta2.WaldurMachine{}))
+		}).Should(BeTrue())
+	})
 
-			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
-				NamespacedName: typeNamespacedName,
-			})
-			Expect(err).NotTo(HaveOccurred())
-			// TODO(user): Add more specific assertions depending on your controller's reconciliation logic.
-			// Example: If you expect a certain status condition after reconciliation, verify it here.
-		})
+	It("defaults the system disk size Waldur requires", func() {
+		resource := &infrastructurev1beta2.WaldurMachine{}
+		Expect(k8sClient.Get(ctx, key, resource)).To(Succeed())
+		Expect(resource.Spec.SystemDiskSize).NotTo(BeNil())
+		Expect(*resource.Spec.SystemDiskSize).To(Equal(infrastructurev1beta2.DefaultSystemDiskSizeGB))
+	})
+
+	It("adds the finalizer on the first reconcile", func() {
+		Expect(reconcileOnce()).To(Equal(reconcile.Result{}))
+
+		resource := &infrastructurev1beta2.WaldurMachine{}
+		Expect(k8sClient.Get(ctx, key, resource)).To(Succeed())
+		Expect(controllerutil.ContainsFinalizer(resource, machineFinalizer)).To(BeTrue())
+	})
+
+	It("waits for the owner Machine before ordering a VM", func() {
+		reconcileOnce() // adds the finalizer
+		Expect(reconcileOnce()).To(Equal(reconcile.Result{}))
+
+		resource := &infrastructurev1beta2.WaldurMachine{}
+		Expect(k8sClient.Get(ctx, key, resource)).To(Succeed())
+		Expect(resource.Status.MarketplaceResourceUuid).To(BeEmpty())
+		Expect(resource.Status.Order).To(BeNil())
+		Expect(resource.Spec.ProviderID).To(BeNil())
+	})
+
+	It("removes the finalizer when deleted before a VM was ordered", func() {
+		reconcileOnce() // adds the finalizer
+
+		resource := &infrastructurev1beta2.WaldurMachine{}
+		Expect(k8sClient.Get(ctx, key, resource)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, resource)).To(Succeed())
+
+		Expect(reconcileOnce()).To(Equal(reconcile.Result{}))
+		Eventually(func() bool {
+			return apierrors.IsNotFound(k8sClient.Get(ctx, key, &infrastructurev1beta2.WaldurMachine{}))
+		}).Should(BeTrue())
 	})
 })

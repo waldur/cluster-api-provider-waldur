@@ -157,6 +157,12 @@ type WaldurClusterStatus struct {
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
+	// Ready is the infrastructure-ready flag of the CAPI v1beta1 contract. CAPI core
+	// up to v1.10 reads only this field; later versions read initialization.provisioned.
+	// Both are kept in step.
+	// +optional
+	Ready bool `json:"ready,omitempty"`
+
 	// Initialization provides information about infrastructure initialization.
 	// Required by the CAPI v1beta2 contract — the core Cluster controller reads
 	// status.initialization.provisioned to determine when to advance the cluster phase.
@@ -236,5 +242,5 @@ type OpenStackTenant struct {
 }
 
 func init() {
-	SchemeBuilder.Register(&WaldurCluster{}, &WaldurClusterList{})
+	objectTypes = append(objectTypes, &WaldurCluster{}, &WaldurClusterList{})
 }

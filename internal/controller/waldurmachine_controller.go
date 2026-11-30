@@ -42,7 +42,10 @@ import (
 
 const machineFinalizer = "waldurmachine.infrastructure.cluster.waldur.com/finalizer"
 
-var errBootstrapNotReady = errors.New("bootstrap secret not ready")
+var (
+	errBootstrapNotReady = errors.New("bootstrap secret not ready")
+	errTenantNotReady    = errors.New("tenant not ready")
+)
 
 // ptrStr safely dereferences a *string for logging; returns "<nil>" if nil.
 func ptrStr(s *string) string {
@@ -75,6 +78,9 @@ type WaldurMachineReconciler struct {
 	// OperatorNamespace is the namespace the controller manager runs in, used to look up
 	// the vault-config Secret.
 	OperatorNamespace string
+	// CAPIVersion is the cluster.x-k8s.io API version used to read Machine and Cluster
+	// objects, detected at startup. Empty means v1beta1.
+	CAPIVersion CAPIAPIVersion
 }
 
 func (r *WaldurMachineReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -115,9 +121,10 @@ func (r *WaldurMachineReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		log.Info("Waiting for Machine Controller to set OwnerRef on WaldurMachine")
 		return ctrl.Result{}, nil
 	}
-	machine := &clusterv1.Machine{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: waldurMachine.Namespace, Name: machineName}, machine); err != nil {
-		return ctrl.Result{}, errors.Wrap(err, "unable to get owner Machine")
+	machineKey := types.NamespacedName{Namespace: waldurMachine.Namespace, Name: machineName}
+	machine, err := getCAPIMachine(ctx, r.Client, r.CAPIVersion, machineKey)
+	if err != nil {
+		return ctrl.Result{}, errors.Wrapf(err, "unable to get owner Machine through %s/%s", capiGroup, r.capiVersion())
 	}
 
 	// Get the owner Cluster via label (avoids util.GetClusterFromMetadata which uses v1beta2).
@@ -126,15 +133,20 @@ func (r *WaldurMachineReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		log.Info("Waiting for Cluster to be set on Machine")
 		return ctrl.Result{}, nil
 	}
-	cluster := &clusterv1.Cluster{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: machine.Namespace, Name: clusterName}, cluster); err != nil {
-		return ctrl.Result{}, errors.Wrap(err, "unable to get Cluster")
+	clusterKey := types.NamespacedName{Namespace: machine.Namespace, Name: clusterName}
+	cluster, err := getCAPICluster(ctx, r.Client, r.CAPIVersion, clusterKey)
+	if err != nil {
+		return ctrl.Result{}, errors.Wrapf(err, "unable to get Cluster through %s/%s", capiGroup, r.capiVersion())
+	}
+	if cluster.InfrastructureRefName == "" {
+		log.Info("Waiting for infrastructureRef to be set on Cluster", "cluster", cluster.Name)
+		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
 
 	// Get the WaldurCluster from the Cluster's infrastructureRef
 	waldurCluster := &infrastructurev1beta2.WaldurCluster{}
 	if err := r.Get(ctx, types.NamespacedName{
-		Name:      cluster.Spec.InfrastructureRef.Name,
+		Name:      cluster.InfrastructureRefName,
 		Namespace: cluster.Namespace,
 	}, waldurCluster); err != nil {
 		return ctrl.Result{}, errors.Wrap(err, "unable to get WaldurCluster")
@@ -146,6 +158,10 @@ func (r *WaldurMachineReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		if err := r.createVM(ctx, machine, &waldurMachine, waldurCluster); err != nil {
 			if errors.Is(err, errBootstrapNotReady) {
 				return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+			}
+			if errors.Is(err, errTenantNotReady) {
+				log.Info("Waiting for tenant", "machine", waldurMachine.Name, "reason", err.Error())
+				return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 			}
 			log.Error(err, "Unable to create VM", "machine", waldurMachine.Name)
 		}
@@ -179,14 +195,20 @@ func (r *WaldurMachineReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 }
 
-func (r *WaldurMachineReconciler) createVM(ctx context.Context, machine *clusterv1.Machine, waldurMachine *infrastructurev1beta2.WaldurMachine, waldurCluster *infrastructurev1beta2.WaldurCluster) error {
+func (r *WaldurMachineReconciler) createVM(ctx context.Context, machine *capiMachine, waldurMachine *infrastructurev1beta2.WaldurMachine, waldurCluster *infrastructurev1beta2.WaldurCluster) error {
 	log := logf.FromContext(ctx)
+
+	// Check the tenant before touching Vault: a SecretID minted (or an RKE2 token written)
+	// for an order that cannot be placed yet would stay valid until its TTL, one per retry.
+	if _, err := readyTenant(waldurMachine, waldurCluster); err != nil {
+		return err
+	}
 
 	var userData *string
 	var vaultSecretID, vaultRoleName string
 
 	if r.VaultClient != nil {
-		vaultConfigSecret, err := r.readVaultConfigSecret(ctx, machine.Spec.ClusterName)
+		vaultConfigSecret, err := r.readVaultConfigSecret(ctx, machine.ClusterName)
 		if err != nil {
 			return err
 		}
@@ -204,14 +226,14 @@ func (r *WaldurMachineReconciler) createVM(ctx context.Context, machine *cluster
 			vaultRoleName = roleName
 		} else {
 			// RKE2 bootstrap path — gate on bootstrap Secret from RKE2 bootstrap provider.
-			if machine.Spec.Bootstrap.DataSecretName == nil {
+			if machine.BootstrapDataSecretName == nil {
 				log.Info("Waiting for bootstrap secret", "machine", waldurMachine.Name)
 				return errBootstrapNotReady
 			}
 			bootstrapSecret := &corev1.Secret{}
 			if err := r.Get(ctx, types.NamespacedName{
 				Namespace: machine.Namespace,
-				Name:      *machine.Spec.Bootstrap.DataSecretName,
+				Name:      *machine.BootstrapDataSecretName,
 			}, bootstrapSecret); err != nil {
 				return errors.Wrap(err, "failed to fetch bootstrap secret")
 			}
@@ -226,14 +248,14 @@ func (r *WaldurMachineReconciler) createVM(ctx context.Context, machine *cluster
 	} else {
 		// No Vault: gate on bootstrap Secret and pass verbatim.
 		// The RKE2 join token will be visible in Waldur's user_data store.
-		if machine.Spec.Bootstrap.DataSecretName == nil {
+		if machine.BootstrapDataSecretName == nil {
 			log.Info("Waiting for bootstrap secret", "machine", waldurMachine.Name)
 			return errBootstrapNotReady
 		}
 		bootstrapSecret := &corev1.Secret{}
 		if err := r.Get(ctx, types.NamespacedName{
 			Namespace: machine.Namespace,
-			Name:      *machine.Spec.Bootstrap.DataSecretName,
+			Name:      *machine.BootstrapDataSecretName,
 		}, bootstrapSecret); err != nil {
 			return errors.Wrap(err, "failed to fetch bootstrap secret")
 		}
@@ -243,22 +265,20 @@ func (r *WaldurMachineReconciler) createVM(ctx context.Context, machine *cluster
 
 	orderPayload, err := r.buildOrderPayload(ctx, waldurMachine, waldurCluster, userData)
 	if err != nil {
+		r.revokeSecretID(ctx, vaultRoleName, vaultSecretID)
 		return err
 	}
 
 	log.Info("Submitting VM creation order", "machine", waldurMachine.Name, "offering", waldurMachine.Spec.OfferingSlug)
-	orderResp, err := r.Waldur.MarketplaceOrdersCreateWithResponse(ctx, orderPayload)
+	order, err := submitOrder(ctx, r.Waldur, "submit VM creation order", orderPayload)
 	if err != nil {
-		return errors.Wrap(err, "unable to submit order")
-	}
-	if orderResp.StatusCode() != 201 {
-		if r.VaultClient != nil && vaultSecretID != "" {
-			_ = r.VaultClient.RevokeSecretID(ctx, vaultRoleName, vaultSecretID)
+		// Revoke only when the order was certainly not created: a VM booting from an
+		// uncertain order would otherwise lose the credential it needs.
+		if !errors.Is(err, errOrderUncertain) {
+			r.revokeSecretID(ctx, vaultRoleName, vaultSecretID)
 		}
-		return errors.Errorf("unable to submit VM creation order, status %d: %s", orderResp.StatusCode(), string(orderResp.Body))
+		return err
 	}
-
-	order := orderResp.JSON201
 	log.Info("VM creation order submitted", "machine", waldurMachine.Name, "order", order.Uuid.String(), "state", order.State)
 
 	waldurMachine.Status.Order = &infrastructurev1beta2.WaldurOrder{
@@ -283,26 +303,20 @@ func (r *WaldurMachineReconciler) buildOrderPayload(
 	userData *string,
 ) (waldurclient.MarketplaceOrdersCreateJSONRequestBody, error) {
 	log := logf.FromContext(ctx)
-	tenant, ok := waldurCluster.Status.Tenants[waldurMachine.Spec.OfferingSlug]
-	if !ok {
-		return waldurclient.MarketplaceOrdersCreateJSONRequestBody{}, errors.Errorf("tenant for offering %q not found in WaldurCluster status", waldurMachine.Spec.OfferingSlug)
-	}
-	if tenant.MarketplaceResourceState != waldurclient.ResourceStateOK {
-		return waldurclient.MarketplaceOrdersCreateJSONRequestBody{}, errors.Errorf("tenant for offering %q is not ready (state: %s)", waldurMachine.Spec.OfferingSlug, tenant.MarketplaceResourceState)
-	}
-	if tenant.ProjectSlug == nil {
-		return waldurclient.MarketplaceOrdersCreateJSONRequestBody{}, errors.Errorf("tenant for offering %q has no project slug", waldurMachine.Spec.OfferingSlug)
-	}
-	if tenant.Uuid == nil {
-		return waldurclient.MarketplaceOrdersCreateJSONRequestBody{}, errors.Errorf("tenant for offering %q has no UUID yet", waldurMachine.Spec.OfferingSlug)
+	tenant, err := readyTenant(waldurMachine, waldurCluster)
+	if err != nil {
+		return waldurclient.MarketplaceOrdersCreateJSONRequestBody{}, err
 	}
 
 	projectResp, err := r.Waldur.ProjectsListWithResponse(ctx, &waldurclient.ProjectsListParams{Slug: tenant.ProjectSlug})
 	if err != nil {
 		return waldurclient.MarketplaceOrdersCreateJSONRequestBody{}, errors.Wrap(err, "unable to list projects")
 	}
-	projects := *projectResp.JSON200
-	if len(projects) == 0 {
+	projects, err := decoded("list projects", projectResp, 200, projectResp.Body, projectResp.JSON200)
+	if err != nil {
+		return waldurclient.MarketplaceOrdersCreateJSONRequestBody{}, err
+	}
+	if len(*projects) == 0 {
 		return waldurclient.MarketplaceOrdersCreateJSONRequestBody{}, errors.Errorf("project with slug %q not found", *tenant.ProjectSlug)
 	}
 
@@ -384,10 +398,10 @@ func (r *WaldurMachineReconciler) buildOrderPayload(
 	}
 
 	log.Info("[DEV] instance cloud-init", "user-data", userData)
-	if waldurMachine.Spec.SystemDiskSize != nil {
-		systemSizeMiB := *waldurMachine.Spec.SystemDiskSize * 1024
-		rawAttrs.SystemVolumeSize = &systemSizeMiB
-	}
+	// Waldur requires a system volume size. The CRD defaults the field; the fallback
+	// covers objects created before that default existed.
+	systemSizeMiB := systemDiskSizeGB(waldurMachine.Spec) * 1024
+	rawAttrs.SystemVolumeSize = &systemSizeMiB
 	if waldurMachine.Spec.DataDiskSize != nil {
 		dataSizeMiB := *waldurMachine.Spec.DataDiskSize * 1024
 		rawAttrs.DataVolumeSize = &dataSizeMiB
@@ -405,7 +419,7 @@ func (r *WaldurMachineReconciler) buildOrderPayload(
 	acceptingTermsOfService := true
 	payload := waldurclient.MarketplaceOrdersCreateJSONRequestBody{
 		Offering:                *offering.Url,
-		Project:                 *projects[0].Url,
+		Project:                 *(*projects)[0].Url,
 		Attributes:              &attrs,
 		AcceptingTermsOfService: &acceptingTermsOfService,
 	}
@@ -583,7 +597,7 @@ func hasRancherFields(secret *corev1.Secret) bool {
 // the controller only generates a per-VM AppRole secret_id and embeds the path in cloud-init.
 //
 // Returns (userData, secretID, roleName, err).
-func (r *WaldurMachineReconciler) buildUserDataWithRancherAgent(ctx context.Context, machine *clusterv1.Machine, waldurMachine *infrastructurev1beta2.WaldurMachine, vaultConfigSecret *corev1.Secret) (userData, secretID, roleName string, err error) {
+func (r *WaldurMachineReconciler) buildUserDataWithRancherAgent(ctx context.Context, machine *capiMachine, waldurMachine *infrastructurev1beta2.WaldurMachine, vaultConfigSecret *corev1.Secret) (userData, secretID, roleName string, err error) {
 	log := logf.FromContext(ctx)
 
 	vaultAddr := string(vaultConfigSecret.Data["vault_addr"])
@@ -592,7 +606,7 @@ func (r *WaldurMachineReconciler) buildUserDataWithRancherAgent(ctx context.Cont
 	rancherURL := string(vaultConfigSecret.Data["rancher_url"])
 	secretPath := string(vaultConfigSecret.Data["rancher_vault_secret_path"])
 	if secretPath == "" {
-		secretPath = fmt.Sprintf("secret/data/haldus.k8s.riigipilv.ee/rancher/%s", machine.Spec.ClusterName)
+		secretPath = fmt.Sprintf("secret/data/haldus.k8s.riigipilv.ee/rancher/%s", machine.ClusterName)
 	}
 
 	log.Info("Generating rancher-system-agent cloud-init", "machine", waldurMachine.Name, "roleName", roleName, "vaultPath", secretPath)
@@ -690,13 +704,13 @@ func (r *WaldurMachineReconciler) getVMOffering(ctx context.Context, tenantMarke
 		return nil, err
 	}
 
-	if offeringsResponse.StatusCode() != 200 {
-		return nil, errors.Errorf("Unable to list subresource offerings for the marketplace resource %s, code %d, reason %s", tenantMPUuid, offeringsResponse.StatusCode(), string(offeringsResponse.Body))
+	offerings, err := decoded("list subresource offerings of "+tenantMPUuid.String(), offeringsResponse, 200,
+		offeringsResponse.Body, offeringsResponse.JSON200)
+	if err != nil {
+		return nil, err
 	}
 
-	offerings := *offeringsResponse.JSON200
-
-	for _, offering := range offerings {
+	for _, offering := range *offerings {
 		if *offering.Type == "OpenStack.Instance" {
 			return &offering, nil
 		}
@@ -705,7 +719,61 @@ func (r *WaldurMachineReconciler) getVMOffering(ctx context.Context, tenantMarke
 	return nil, errors.Errorf("Unable to find a VM offering for the marketplace resource offering %s, list is empty", tenantMPUuid)
 }
 
+// systemDiskSizeGB returns the machine's system disk size in GB, or the default.
+func systemDiskSizeGB(spec infrastructurev1beta2.WaldurMachineSpec) int {
+	if spec.SystemDiskSize != nil {
+		return *spec.SystemDiskSize
+	}
+	return infrastructurev1beta2.DefaultSystemDiskSizeGB
+}
+
+// readyTenant returns the tenant the machine's VM goes into, or an error wrapping
+// errTenantNotReady while that tenant cannot take a VM order yet.
+func readyTenant(
+	waldurMachine *infrastructurev1beta2.WaldurMachine, waldurCluster *infrastructurev1beta2.WaldurCluster,
+) (infrastructurev1beta2.OpenStackTenant, error) {
+	slug := waldurMachine.Spec.OfferingSlug
+	tenant, ok := waldurCluster.Status.Tenants[slug]
+	switch {
+	case !ok:
+		return tenant, errors.Wrapf(errTenantNotReady, "tenant for offering %q not found in WaldurCluster status", slug)
+	case tenant.MarketplaceResourceState != waldurclient.ResourceStateOK:
+		return tenant, errors.Wrapf(errTenantNotReady, "tenant for offering %q is not ready (state: %s)",
+			slug, tenant.MarketplaceResourceState)
+	case tenant.ProjectSlug == nil:
+		return tenant, errors.Wrapf(errTenantNotReady, "tenant for offering %q has no project slug", slug)
+	case tenant.Uuid == nil:
+		return tenant, errors.Wrapf(errTenantNotReady, "tenant for offering %q has no UUID yet", slug)
+	}
+	return tenant, nil
+}
+
+// revokeSecretID destroys a SecretID minted for an order that was not placed, so it
+// cannot be used to read the cluster's join or registration token. A no-op without one.
+func (r *WaldurMachineReconciler) revokeSecretID(ctx context.Context, roleName, secretID string) {
+	if r.VaultClient == nil || secretID == "" {
+		return
+	}
+	if err := r.VaultClient.RevokeSecretID(ctx, roleName, secretID); err != nil {
+		logf.FromContext(ctx).Error(err, "Unable to revoke Vault secret_id; it stays valid until its TTL", "role", roleName)
+	}
+}
+
+// capiVersion returns the configured API version, defaulting to v1beta1.
+func (r *WaldurMachineReconciler) capiVersion() CAPIAPIVersion {
+	if r.CAPIVersion == "" {
+		return CAPIv1beta1
+	}
+	return r.CAPIVersion
+}
+
 func (r *WaldurMachineReconciler) setMachineReadyCondition(waldurMachine *infrastructurev1beta2.WaldurMachine) {
+	// status.ready is the v1beta1 contract flag (CAPI core <= v1.10 reads only this);
+	// status.initialization.provisioned is the v1beta2 one. Keep them in step.
+	waldurMachine.Status.Ready = waldurMachine.Status.Initialization != nil &&
+		waldurMachine.Status.Initialization.Provisioned != nil &&
+		*waldurMachine.Status.Initialization.Provisioned
+
 	switch waldurMachine.Status.State {
 	case waldurclient.CoreStatesOK:
 		meta.SetStatusCondition(&waldurMachine.Status.Conditions, metav1.Condition{

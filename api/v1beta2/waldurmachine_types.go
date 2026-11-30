@@ -21,6 +21,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+// DefaultSystemDiskSizeGB is the system disk size used when SystemDiskSize is unset.
+// Keep it in step with the +kubebuilder:default marker on SystemDiskSize, which makes
+// the API server fill in the same value.
+const DefaultSystemDiskSizeGB = 10
+
 // WaldurMachineSpec defines the desired state of WaldurMachine.
 type WaldurMachineSpec struct {
 	// ProviderID is the identifier of the VM in the cloud provider, set after provisioning.
@@ -42,8 +47,12 @@ type WaldurMachineSpec struct {
 	// Image is the name or UUID of the OS image to use for this VM.
 	Image string `json:"image"`
 
-	// SystemDiskSize is the size in GB of the system (root) disk.
+	// SystemDiskSize is the size in GB of the system (root) disk. Waldur requires the
+	// system volume to be at least 1 GiB and at least the image's minimum disk size.
+	// The default, 10 GB, is the smallest size allowed here and covers common cloud
+	// images; set a larger size for images that need more.
 	// +kubebuilder:validation:Minimum=10
+	// +kubebuilder:default=10
 	// +optional
 	SystemDiskSize *int `json:"systemDiskSize,omitempty"`
 
@@ -65,6 +74,12 @@ type WaldurMachineStatus struct {
 	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// Ready is the infrastructure-ready flag of the CAPI v1beta1 contract. CAPI core
+	// up to v1.10 reads only this field; later versions read initialization.provisioned.
+	// Both are kept in step.
+	// +optional
+	Ready bool `json:"ready,omitempty"`
 
 	// Initialization provides information about machine provisioning completion.
 	// Required by the CAPI v1beta2 contract.
@@ -132,5 +147,5 @@ type WaldurMachineList struct {
 }
 
 func init() {
-	SchemeBuilder.Register(&WaldurMachine{}, &WaldurMachineList{})
+	objectTypes = append(objectTypes, &WaldurMachine{}, &WaldurMachineList{})
 }

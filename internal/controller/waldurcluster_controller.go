@@ -66,9 +66,12 @@ func (r *WaldurClusterReconciler) getOrCreateProject(ctx context.Context, org *w
 		return nil, err
 	}
 
-	projects := *projectResponse.JSON200
+	projects, err := decoded("list projects", projectResponse, 200, projectResponse.Body, projectResponse.JSON200)
+	if err != nil {
+		return nil, err
+	}
 
-	if len(projects) == 0 {
+	if len(*projects) == 0 {
 		log.Info("Creating Waldur project", "project", projectName)
 		projectData := waldurclient.ProjectsCreateJSONRequestBody{
 			Name:     projectName,
@@ -80,11 +83,16 @@ func (r *WaldurClusterReconciler) getOrCreateProject(ctx context.Context, org *w
 			return nil, err
 		}
 
-		log.Info("Waldur project created", "project", projectName, "slug", ptr.Deref(projectCreateResponse.JSON201.Slug, ""))
-		return projectCreateResponse.JSON201, nil
+		created, err := decoded("create project "+projectName, projectCreateResponse, 201,
+			projectCreateResponse.Body, projectCreateResponse.JSON201)
+		if err != nil {
+			return nil, err
+		}
+		log.Info("Waldur project created", "project", projectName, "slug", ptr.Deref(created.Slug, ""))
+		return created, nil
 	}
 
-	return &projects[0], nil
+	return &(*projects)[0], nil
 }
 
 // controllerNodeCores and controllerNodeRam are the per-node resource defaults for
@@ -97,7 +105,7 @@ const (
 	systemDiskMB        = 20 * 1024
 )
 
-func (r *WaldurClusterReconciler) calculateLimits(ctx context.Context, offering *waldurclient.PublicOfferingDetails, dc infrastructurev1beta2.DatacenterSpec) (map[string]int, error) {
+func (r *WaldurClusterReconciler) calculateLimits(ctx context.Context, offering *waldurclient.PublicOfferingDetails, dc infrastructurev1beta2.DatacenterSpec) (map[string]float64, error) {
 	cores := 3*controllerNodeCores + lbNodeCores
 	ram := 3*controllerNodeRamMB + lbNodeRamMB
 	storage := (3 + 1) * systemDiskMB // controller + lb system disks
@@ -118,10 +126,10 @@ func (r *WaldurClusterReconciler) calculateLimits(ctx context.Context, offering 
 		}
 	}
 
-	return map[string]int{
-		"cores":   cores,
-		"ram":     ram,
-		"storage": storage,
+	return map[string]float64{
+		"cores":   float64(cores),
+		"ram":     float64(ram),
+		"storage": float64(storage),
 	}, nil
 }
 
@@ -143,14 +151,11 @@ func (r *WaldurClusterReconciler) submitTenantCreationOrder(ctx context.Context,
 	if err != nil {
 		return nil, errors.Wrap(err, "unable to calculate tenant resource limits")
 	}
-	// The order API takes limits as numbers; the quotas themselves are whole units.
-	orderLimits := make(map[string]float64, len(limits))
-	for name, value := range limits {
-		orderLimits[name] = float64(value)
-	}
 
-	plans := *offering.Plans
-	plan := plans[0] // TODO: select a plan based on user input
+	plan, err := firstActivePlan(offering) // TODO: select a plan based on user input
+	if err != nil {
+		return nil, err
+	}
 	planUrl := plan.Url
 	acceptingTermsOfService := true
 
@@ -159,20 +164,11 @@ func (r *WaldurClusterReconciler) submitTenantCreationOrder(ctx context.Context,
 		Project:                 *project.Url,
 		Plan:                    planUrl,
 		Attributes:              &attrs,
-		Limits:                  &orderLimits,
+		Limits:                  &limits,
 		AcceptingTermsOfService: &acceptingTermsOfService,
 	}
 
-	orderResponse, err := r.Waldur.MarketplaceOrdersCreateWithResponse(ctx, orderPayload)
-	if err != nil {
-		return nil, err
-	}
-
-	if orderResponse.StatusCode() != 201 {
-		return nil, errors.Errorf("unable to submit an order, details: %s", string(orderResponse.Body))
-	}
-
-	return orderResponse.JSON201, nil
+	return submitOrder(ctx, r.Waldur, "submit tenant order", orderPayload)
 }
 
 func (r *WaldurClusterReconciler) refreshTenant(ctx context.Context, existing *infrastructurev1beta2.OpenStackTenant) error {
@@ -274,7 +270,7 @@ func (r *WaldurClusterReconciler) createTenant(ctx context.Context, dc infrastru
 	tenantUuid := order.ResourceUuid
 	openStackTenant := &infrastructurev1beta2.OpenStackTenant{
 		Order:                   waldurOrder,
-		Name:                    *order.ResourceName,
+		Name:                    ptr.Deref(order.ResourceName, ""),
 		ProjectSlug:             project.Slug,
 		MarketplaceResourceUuid: order.MarketplaceResourceUuid.String(),
 	}
@@ -302,9 +298,7 @@ func (r *WaldurClusterReconciler) getOpenStackTenant(ctx context.Context, tenant
 		return nil, err
 	}
 
-	tenant := tenantResponse.JSON200
-
-	return tenant, nil
+	return decoded("get tenant", tenantResponse, 200, tenantResponse.Body, tenantResponse.JSON200)
 }
 
 func (r *WaldurClusterReconciler) getCustomer(ctx context.Context, orgName string) (*waldurclient.Customer, error) {
@@ -323,17 +317,16 @@ func (r *WaldurClusterReconciler) getCustomer(ctx context.Context, orgName strin
 		return nil, err
 	}
 
-	if orgResponse.StatusCode() != 200 {
-		return nil, errors.Errorf("unable to get customer %q, reason: %s", orgName, string(orgResponse.Body))
+	orgs, err := decoded(fmt.Sprintf("get customer %q", orgName), orgResponse, 200, orgResponse.Body, orgResponse.JSON200)
+	if err != nil {
+		return nil, err
 	}
 
-	orgs := *orgResponse.JSON200
-
-	if len(orgs) == 0 {
+	if len(*orgs) == 0 {
 		return nil, errors.Errorf("unable to find a customer with name %q", orgName)
 	}
 
-	return &orgs[0], nil
+	return &(*orgs)[0], nil
 }
 
 func (r *WaldurClusterReconciler) deleteProject(ctx context.Context, projectSlug string) error {
@@ -344,12 +337,15 @@ func (r *WaldurClusterReconciler) deleteProject(ctx context.Context, projectSlug
 		return err
 	}
 
-	projects := *projectResponse.JSON200
-	if len(projects) == 0 {
+	projects, err := decoded("list projects", projectResponse, 200, projectResponse.Body, projectResponse.JSON200)
+	if err != nil {
+		return err
+	}
+	if len(*projects) == 0 {
 		return nil // already gone
 	}
 
-	projectUuid := projects[0].Uuid
+	projectUuid := (*projects)[0].Uuid
 	if projectUuid == nil {
 		return errors.Errorf("project %q has no UUID", projectSlug)
 	}
@@ -584,6 +580,9 @@ func (r *WaldurClusterReconciler) setReadyCondition(waldurCluster *infrastructur
 		})
 		waldurCluster.Status.Initialization = &infrastructurev1beta2.WaldurClusterInitialization{Provisioned: new(true)}
 	}
+	// status.ready is the v1beta1 contract flag (CAPI core <= v1.10 reads only this);
+	// status.initialization.provisioned is the v1beta2 one. Keep them in step.
+	waldurCluster.Status.Ready = *waldurCluster.Status.Initialization.Provisioned
 }
 
 func anyTenantErred(tenants map[string]infrastructurev1beta2.OpenStackTenant) bool {
