@@ -3,7 +3,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.20.1
+    controller-gen.kubebuilder.io/version: v0.23.0
   labels:
     cluster.x-k8s.io/v1beta1: v1beta2
     cluster.x-k8s.io/v1beta2: v1beta2
@@ -86,8 +86,12 @@ spec:
                           Follows the format "waldur://<vm-uuid>". Required by the CAPI Machine controller.
                         type: string
                       systemDiskSize:
-                        description: SystemDiskSize is the size in GB of the system
-                          (root) disk.
+                        default: 10
+                        description: |-
+                          SystemDiskSize is the size in GB of the system (root) disk. Waldur requires the
+                          system volume to be at least 1 GiB and at least the image's minimum disk size.
+                          The default, 10 GB, is the smallest size allowed here and covers common cloud
+                          images; set a larger size for images that need more.
                         minimum: 10
                         type: integer
                       vsanDiskSize:

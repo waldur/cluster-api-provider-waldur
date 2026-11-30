@@ -27,6 +27,8 @@ import (
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
+	"k8s.io/client-go/discovery"
+
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -186,7 +188,8 @@ func main() {
 		metricsServerOptions.KeyName = metricsCertKey
 	}
 
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	restConfig := ctrl.GetConfigOrDie()
+	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                metricsServerOptions,
 		WebhookServer:          webhookServer,
@@ -316,6 +319,31 @@ func main() {
 		setupLog.Info("VAULT_ADDR not set — Vault integration disabled; RKE2 token will appear in user_data")
 	}
 
+	// Pick the cluster.x-k8s.io version used to read Cluster and Machine objects:
+	// CAPI core <= v1.10 serves only v1beta1, v1.16+ only v1beta2.
+	// CAPI_API_VERSION=v1beta1|v1beta2 skips detection.
+	var capiVersion controller.CAPIAPIVersion
+	if v := os.Getenv("CAPI_API_VERSION"); v != "" {
+		capiVersion, err = controller.ParseCAPIAPIVersion(v)
+		if err != nil {
+			setupLog.Error(err, "Invalid CAPI_API_VERSION")
+			os.Exit(1)
+		}
+		setupLog.Info("Using configured CAPI API version", "version", capiVersion)
+	} else {
+		dc, err := discovery.NewDiscoveryClientForConfig(restConfig)
+		if err != nil {
+			setupLog.Error(err, "Failed to create discovery client")
+			os.Exit(1)
+		}
+		capiVersion, err = controller.DetectCAPIAPIVersion(context.Background(), dc)
+		if err != nil {
+			setupLog.Error(err, "Failed to detect CAPI API version")
+			os.Exit(1)
+		}
+		setupLog.Info("Detected CAPI API version", "version", capiVersion)
+	}
+
 	if err := (&controller.WaldurClusterReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
@@ -331,6 +359,7 @@ func main() {
 		VaultClient:       vaultClient,
 		BaseTemplate:      baseTemplate,
 		OperatorNamespace: operatorNamespace,
+		CAPIVersion:       capiVersion,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "WaldurMachine")
 		os.Exit(1)

@@ -18,6 +18,9 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
+	"io"
+	"net/http"
 
 	uuid "github.com/google/uuid"
 	openapitypes "github.com/oapi-codegen/runtime/types"
@@ -25,6 +28,24 @@ import (
 	infrastructurev1beta2 "github.com/waldur/cluster-api-provider-waldur/api/v1beta2"
 	waldurclient "github.com/waldur/go-client"
 )
+
+// statusCoder is the part of every generated Waldur response decoded needs.
+type statusCoder interface{ StatusCode() int }
+
+// decoded returns the decoded body of a Waldur response, or an error naming the call, the
+// HTTP status and the start of the body when the status is not want or the body did not
+// decode (for example a 401, a 500, or an HTML error page). The generated client leaves
+// JSON200/JSON201 nil in those cases, so dereferencing them directly panics the reconcile.
+func decoded[T any](what string, resp statusCoder, want int, body []byte, value *T) (*T, error) {
+	if resp.StatusCode() != want || value == nil {
+		const limit = 300
+		if len(body) > limit {
+			body = append(body[:limit:limit], "..."...)
+		}
+		return nil, errors.Errorf("unable to %s: status %d: %s", what, resp.StatusCode(), string(body))
+	}
+	return value, nil
+}
 
 // getFlavor looks up an OpenStack flavor by name within an offering.
 func getFlavor(ctx context.Context, waldur waldurclient.ClientWithResponses, offering *waldurclient.PublicOfferingDetails, flavorName string) (*waldurclient.OpenStackFlavor, error) {
@@ -35,11 +56,14 @@ func getFlavor(ctx context.Context, waldur waldurclient.ClientWithResponses, off
 	if err != nil {
 		return nil, err
 	}
-	flavors := *resp.JSON200
-	if len(flavors) == 0 {
+	flavors, err := decoded("list flavors", resp, 200, resp.Body, resp.JSON200)
+	if err != nil {
+		return nil, err
+	}
+	if len(*flavors) == 0 {
 		return nil, errors.Errorf("flavor %q not found in offering %s", flavorName, *offering.Slug)
 	}
-	return &flavors[0], nil
+	return &(*flavors)[0], nil
 }
 
 // getImage looks up an OpenStack image by name within an offering.
@@ -51,11 +75,14 @@ func getImage(ctx context.Context, waldur waldurclient.ClientWithResponses, offe
 	if err != nil {
 		return nil, err
 	}
-	images := *resp.JSON200
-	if len(images) == 0 {
+	images, err := decoded("list images", resp, 200, resp.Body, resp.JSON200)
+	if err != nil {
+		return nil, err
+	}
+	if len(*images) == 0 {
 		return nil, errors.Errorf("image %q not found in offering %s", imageName, *offering.Slug)
 	}
-	return &images[0], nil
+	return &(*images)[0], nil
 }
 
 // getTenantSecurityGroups returns all security groups belonging to a tenant.
@@ -66,7 +93,11 @@ func getTenantSecurityGroups(ctx context.Context, waldur waldurclient.ClientWith
 	if err != nil {
 		return nil, errors.Wrap(err, "unable to list security groups")
 	}
-	return *resp.JSON200, nil
+	groups, err := decoded("list security groups", resp, 200, resp.Body, resp.JSON200)
+	if err != nil {
+		return nil, err
+	}
+	return *groups, nil
 }
 
 // getTenantSubnets returns all subnets belonging to a tenant.
@@ -77,7 +108,11 @@ func getTenantSubnets(ctx context.Context, waldur waldurclient.ClientWithRespons
 	if err != nil {
 		return nil, errors.Wrap(err, "unable to list subnets")
 	}
-	return *resp.JSON200, nil
+	subnets, err := decoded("list subnets", resp, 200, resp.Body, resp.JSON200)
+	if err != nil {
+		return nil, err
+	}
+	return *subnets, nil
 }
 
 // getTenantVolumeTypes returns all volume types available in a tenant.
@@ -88,36 +123,151 @@ func getTenantVolumeTypes(ctx context.Context, waldur waldurclient.ClientWithRes
 	if err != nil {
 		return nil, errors.Wrap(err, "unable to list volume types")
 	}
-	return *resp.JSON200, nil
+	volumeTypes, err := decoded("list volume types", resp, 200, resp.Body, resp.JSON200)
+	if err != nil {
+		return nil, err
+	}
+	return *volumeTypes, nil
 }
+
+// offeringFields is the part of a public offering the provider uses. Offerings are decoded
+// into it by hand instead of through the generated client: the generated BasePublicPlan
+// declares minimal_price as a string while Waldur sends a number, so the generated decoder
+// rejects every offering that has plans (waldur/waldur-mastermind#1266). Leaving
+// minimal_price out of this struct means it is never decoded.
+type offeringFields struct {
+	Uuid  *openapitypes.UUID `json:"uuid"`
+	Slug  *string            `json:"slug"`
+	Url   *string            `json:"url"`
+	Name  *string            `json:"name"`
+	Type  *string            `json:"type"`
+	Plans []struct {
+		Uuid     *openapitypes.UUID `json:"uuid"`
+		Url      *string            `json:"url"`
+		Name     *string            `json:"name"`
+		Archived *bool              `json:"archived"`
+	} `json:"plans"`
+}
+
+func (o offeringFields) details() *waldurclient.PublicOfferingDetails {
+	plans := make([]waldurclient.BasePublicPlan, 0, len(o.Plans))
+	for _, p := range o.Plans {
+		plans = append(plans, waldurclient.BasePublicPlan{Uuid: p.Uuid, Url: p.Url, Name: p.Name, Archived: p.Archived})
+	}
+	return &waldurclient.PublicOfferingDetails{
+		Uuid: o.Uuid, Slug: o.Slug, Url: o.Url, Name: o.Name, Type: o.Type, Plans: &plans,
+	}
+}
+
+// decodeRaw reads a raw Waldur response into value, with the same errors as decoded. It is
+// used where the generated response types disagree with what Waldur sends
+// (waldur/waldur-mastermind#1266): value is a local struct holding only the fields the
+// provider reads, so a mistyped field elsewhere in the response is never decoded.
+func decodeRaw(what string, resp *http.Response, err error, want int, value any) error {
+	if err != nil {
+		return errors.Wrapf(err, "unable to %s", what)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return errors.Wrapf(err, "unable to %s: reading the response", what)
+	}
+	if _, err := decoded(what, httpStatus(resp.StatusCode), want, body, &body); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(body, value); err != nil {
+		return errors.Wrapf(err, "unable to %s: decoding the response", what)
+	}
+	return nil
+}
+
+type httpStatus int
+
+func (s httpStatus) StatusCode() int { return int(s) }
 
 // getOffering looks up a Waldur marketplace offering by slug.
 func getOffering(ctx context.Context, waldur waldurclient.ClientWithResponses, offeringSlug string) (*waldurclient.PublicOfferingDetails, error) {
-	offeringResponse, err := waldur.MarketplacePublicOfferingsListWithResponse(ctx, &waldurclient.MarketplacePublicOfferingsListParams{
+	resp, err := waldur.MarketplacePublicOfferingsList(ctx, &waldurclient.MarketplacePublicOfferingsListParams{
 		Slug: &offeringSlug,
 	})
-	if err != nil {
+	var offerings []offeringFields
+	if err := decodeRaw("list offerings", resp, err, 200, &offerings); err != nil {
 		return nil, err
 	}
-
-	offerings := *offeringResponse.JSON200
 	if len(offerings) == 0 {
 		return nil, errors.Errorf("unable to find an offering with slug %s", offeringSlug)
 	}
-
-	return &offerings[0], nil
+	return offerings[0].details(), nil
 }
 
-// getOffering looks up a Waldur marketplace offering by UUID.
+// getOfferingByUUID looks up a Waldur marketplace offering by UUID.
 func getOfferingByUUID(ctx context.Context, waldur waldurclient.ClientWithResponses, offeringUuid openapitypes.UUID) (*waldurclient.PublicOfferingDetails, error) {
-	offeringResponse, err := waldur.MarketplacePublicOfferingsRetrieveWithResponse(ctx, offeringUuid, &waldurclient.MarketplacePublicOfferingsRetrieveParams{})
-	if err != nil {
+	resp, err := waldur.MarketplacePublicOfferingsRetrieve(ctx, offeringUuid, &waldurclient.MarketplacePublicOfferingsRetrieveParams{})
+	var offering offeringFields
+	if err := decodeRaw("get offering", resp, err, 200, &offering); err != nil {
 		return nil, err
 	}
+	return offering.details(), nil
+}
 
-	offering := *offeringResponse.JSON200
+// firstActivePlan returns the first plan of the offering that is not archived.
+func firstActivePlan(offering *waldurclient.PublicOfferingDetails) (*waldurclient.BasePublicPlan, error) {
+	if offering.Plans != nil {
+		for i, p := range *offering.Plans {
+			if p.Url != nil && (p.Archived == nil || !*p.Archived) {
+				return &(*offering.Plans)[i], nil
+			}
+		}
+	}
+	return nil, errors.Errorf("offering %s has no active plan", ptrStr(offering.Slug))
+}
 
-	return &offering, nil
+// orderFields is the part of an order the provider reads. The generated OrderDetails
+// declares old_cost_estimate as a number while Waldur sends a string, so the generated
+// decoder rejects every order (waldur/waldur-mastermind#1266).
+type orderFields struct {
+	Uuid                    *openapitypes.UUID         `json:"uuid"`
+	Type                    *waldurclient.RequestTypes `json:"type"`
+	State                   *waldurclient.OrderState   `json:"state"`
+	MarketplaceResourceUuid *openapitypes.UUID         `json:"marketplace_resource_uuid"`
+	ResourceUuid            *openapitypes.UUID         `json:"resource_uuid"`
+	ResourceName            *string                    `json:"resource_name"`
+}
+
+func (o orderFields) details() *waldurclient.OrderDetails {
+	return &waldurclient.OrderDetails{
+		Uuid: o.Uuid, Type: o.Type, State: o.State, MarketplaceResourceUuid: o.MarketplaceResourceUuid,
+		ResourceUuid: o.ResourceUuid, ResourceName: o.ResourceName,
+	}
+}
+
+// errOrderUncertain marks a submitOrder failure after which the order may exist in Waldur:
+// the request may have arrived, or Waldur answered 201 with a body that could not be read.
+// Credentials embedded in the order must then not be revoked.
+var errOrderUncertain = errors.New("the order may have been created")
+
+// submitOrder places a marketplace order and returns it. It never fails on a field of the
+// response the provider does not read, so an order Waldur accepted is not mistaken for a
+// failed one.
+func submitOrder(
+	ctx context.Context, waldur waldurclient.ClientWithResponses, what string,
+	payload waldurclient.MarketplaceOrdersCreateJSONRequestBody,
+) (*waldurclient.OrderDetails, error) {
+	resp, err := waldur.MarketplaceOrdersCreate(ctx, payload)
+	if err != nil {
+		return nil, errors.Wrapf(errOrderUncertain, "unable to %s: %v", what, err)
+	}
+	var order orderFields
+	if err := decodeRaw(what, resp, nil, 201, &order); err != nil {
+		if resp.StatusCode == 201 {
+			return nil, errors.Wrapf(errOrderUncertain, "%v", err)
+		}
+		return nil, err
+	}
+	if order.Uuid == nil || order.MarketplaceResourceUuid == nil || order.Type == nil || order.State == nil {
+		return nil, errors.Errorf("unable to %s: the response lacks the order's uuid, type, state or resource", what)
+	}
+	return order.details(), nil
 }
 
 // getMarketplaceResource fetches a Waldur marketplace resource by its UUID string.
@@ -127,12 +277,18 @@ func getMarketplaceResource(ctx context.Context, waldur waldurclient.ClientWithR
 		return nil, errors.Wrap(err, "unable to parse marketplace resource UUID")
 	}
 
-	resp, err := waldur.MarketplaceResourcesRetrieveWithResponse(ctx, resourceUuid, &waldurclient.MarketplaceResourcesRetrieveParams{})
-	if err != nil {
-		return nil, errors.Wrap(err, "unable to retrieve marketplace resource")
+	// The generated Resource embeds creation_order, whose old_cost_estimate is declared a
+	// number but sent as a string (waldur/waldur-mastermind#1266).
+	resp, err := waldur.MarketplaceResourcesRetrieve(ctx, resourceUuid, &waldurclient.MarketplaceResourcesRetrieveParams{})
+	var resource struct {
+		State        *waldurclient.ResourceState `json:"state"`
+		Scope        *string                     `json:"scope"`
+		ResourceUuid *openapitypes.UUID          `json:"resource_uuid"`
 	}
-
-	return resp.JSON200, nil
+	if err := decodeRaw("get marketplace resource", resp, err, 200, &resource); err != nil {
+		return nil, err
+	}
+	return &waldurclient.Resource{State: resource.State, Scope: resource.Scope, ResourceUuid: resource.ResourceUuid}, nil
 }
 
 // refreshOrder fetches the current state of a Waldur order and updates the in-memory record.
@@ -142,12 +298,15 @@ func refreshOrder(ctx context.Context, waldur waldurclient.ClientWithResponses, 
 		return err
 	}
 
-	orderResponse, err := waldur.MarketplaceOrdersRetrieveWithResponse(ctx, orderUuid, &waldurclient.MarketplaceOrdersRetrieveParams{})
-	if err != nil {
+	resp, err := waldur.MarketplaceOrdersRetrieve(ctx, orderUuid, &waldurclient.MarketplaceOrdersRetrieveParams{})
+	var fields orderFields
+	if err := decodeRaw("get order", resp, err, 200, &fields); err != nil {
 		return err
 	}
-
-	order := orderResponse.JSON200
+	order := fields.details()
+	if order.State == nil {
+		return errors.Errorf("order %s has no state", existingOrder.Uuid)
+	}
 	existingOrder.State = *order.State
 
 	if order.ResourceUuid != nil {

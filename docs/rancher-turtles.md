@@ -27,53 +27,85 @@ Turtles installs the provider Deployment in the **same namespace as the `CAPIPro
 
 ## Compatibility matrix
 
-| Provider | Provider API | CAPI core | CAPI Cluster API served | Rancher Turtles | Rancher |
-|---|---|---|---|---|---|
-| v0.1.x | `infrastructure.cluster.waldur.com/v1beta2` | v1.10.x | `cluster.x-k8s.io/v1beta1` | v0.25.x | v2.13.x |
-| v0.1.x | `infrastructure.cluster.waldur.com/v1beta2` | v1.12.x | `cluster.x-k8s.io/v1beta1` | v0.26.x | v2.14.x |
+Rancher pins the Turtles version, and Turtles pins the CAPI core version. The CAPI core
+version decides which contract the provider must follow and which `cluster.x-k8s.io`
+API versions the API server serves.
 
-The provider API and contract implementation are **v1beta2 only**:
-`WaldurCluster`, `WaldurMachine`, and `WaldurMachineTemplate` are served only as
-`infrastructure.cluster.waldur.com/v1beta2`. For compatibility with the CAPI core versions
-bundled with Turtles, the controller reads CAPI `Cluster` and `Machine` objects using
-`cluster.x-k8s.io/v1beta1`.
+| Rancher | Turtles | CAPI core | Contract core expects | Cluster/Machine API served | Provider |
+|---|---|---|---|---|---|
+| 2.13 | v0.25.x | v1.10 | v1beta1 | v1beta1 | ✅ reads v1beta1 |
+| — | — | v1.11 | v1beta2 (v1beta1 accepted) | v1beta1 + v1beta2 | ✅ reads v1beta2 |
+| 2.14 | v0.26.x | v1.12 | v1beta2 (v1beta1 accepted) | v1beta1 + v1beta2 | ✅ reads v1beta2 |
+| 2.15 | v0.27.x | v1.13 | v1beta2 (v1beta1 accepted) | v1beta1 + v1beta2 | ✅ reads v1beta2 |
+| not known yet | not known yet | v1.14–v1.15 | v1beta2 (v1beta1 accepted) | v1beta1 + v1beta2 | ✅ reads v1beta2 |
+| not known yet | not known yet | v1.16+ | v1beta2 only | v1beta2 only | ⚠️ reads v1beta2, needs a `contract: v1beta2` release series in `metadata.yaml` |
+
+- **"—":** no known Rancher or Turtles release ships that CAPI version. A plain `clusterctl` install can still run it.
+- The provider's own API is `infrastructure.cluster.waldur.com/v1beta2` on every row.
+  `WaldurCluster`, `WaldurMachine` and `WaldurMachineTemplate` are served only in that version.
+- Check a row on a real cluster with `hack/local-capi-test.sh` (see the README).
+
+To find the versions on a management cluster:
+
+```sh
+helm list -A | grep -i turtles
+kubectl get capiproviders -A
+kubectl get crd clusters.cluster.x-k8s.io -o jsonpath='{.spec.versions[*].name}'
+```
 
 ### Known compatibility constraints and workarounds
 
 **1. Turtles pre-flight rejects `contract: v1beta2`**
 
 Turtles ≤ v0.25.x refuses to install providers that declare `contract: v1beta2` in
-`metadata.yaml`. The current packaging workaround declares `contract: v1beta1` in
-`metadata.yaml` so Turtles can install the provider.
+`metadata.yaml`. The packaging therefore declares `contract: v1beta1`, and Turtles reports
+`CAPIProvider.status.contract: v1beta1` because it copies that value.
 
-This metadata value does **not** mean the Waldur provider implements or serves the v1beta1
-infrastructure provider contract. The provider remains v1beta2-only. Turtles reports
-`CAPIProvider.status.contract: v1beta1` because it copies the compatibility value from
-`metadata.yaml`.
+The provider implements the readiness part of both contracts, so this value is accurate
+for CAPI core up to v1.15. CAPI v1.16 drops the v1beta1 contract; before supporting it, add a
+release series with `contract: v1beta2`, so clusterctl and Turtles pick the right release.
 
-**2. Provider reads Cluster/Machine via `cluster.x-k8s.io/v1beta1` for cross-version compatibility**
+**2. Readiness: `status.ready` and `status.initialization.provisioned`**
 
-CAPI core's `v1beta2` Cluster/Machine API group is not guaranteed to be served by every CAPI core version this provider supports — for example, newer lines like v1.12.x (bundled with Turtles v0.26.x) do serve `v1beta2` (it's even the storage version there), but older lines like v1.10.x (bundled with Turtles v0.25.x) predate it. Rather than branch on the CAPI core version at runtime, the provider reads `Cluster` and `Machine` objects exclusively via `cluster.x-k8s.io/v1beta1`, which is served across all supported CAPI core versions, keeping a single code path compatible with both.
+CAPI core up to v1.10 decides that infrastructure is ready from `status.ready` only. From
+v1.11 it reads `status.initialization.provisioned`. `WaldurCluster` and `WaldurMachine` set
+both fields, always to the same value.
 
-When reconciling a `v1beta1` Cluster, the CAPI core controller looks for the label `cluster.x-k8s.io/v1beta1` on the infrastructure provider CRD to resolve the correct API version. The provider CRD must declare **both** labels:
+Without `status.ready`, CAPI v1.10 never marks the Cluster or Machine as infrastructure-ready.
+The RKE2 bootstrap provider then never writes the bootstrap Secret, so no VMs are ordered.
+The Rancher-agent path does not wait for that Secret, so nodes can still join through Rancher
+while the CAPI objects stay in `Provisioning`.
+
+**3. Reading `Cluster` and `Machine`: the API version is detected at startup**
+
+CAPI core v1.10 serves only `cluster.x-k8s.io/v1beta1`. v1.11 to v1.15 serve both versions,
+and v1.16 serves only `v1beta2`. At startup the manager asks the API server which versions
+it serves for `clusters` and `machines`. It uses `v1beta2` when served, otherwise `v1beta1`,
+and logs `Detected CAPI API version`. `internal/controller/capi.go` hides the difference
+between the two versions from the reconcilers.
+
+- Set `CAPI_API_VERSION=v1beta1` or `v1beta2` on the manager to skip detection.
+- The version is detected once. After a CAPI upgrade that stops serving the version in use,
+  restart the manager.
+- The CAPI Go module's `util.GetOwnerCluster`, `util.GetOwnerMachine` and
+  `util.GetClusterFromMetadata` always read `v1beta2`, and fail on CAPI v1.10 with
+  `no matches for kind "Cluster" in version "cluster.x-k8s.io/v1beta2"`. The provider does
+  not use them: it inspects owner references directly and reads through `capi.go`.
+
+When reconciling a `v1beta1` Cluster, the CAPI core controller looks for the label
+`cluster.x-k8s.io/v1beta1` on the infrastructure provider CRD to resolve the correct API
+version. The provider CRDs declare **both** labels:
 
 ```yaml
 labels:
-  cluster.x-k8s.io/v1beta1: v1beta2   # required: lets CAPI core match this CRD for v1beta1 Clusters
-  cluster.x-k8s.io/v1beta2: v1beta2   # marks the provider contract version in code
+  cluster.x-k8s.io/v1beta1: v1beta2   # lets CAPI core match this CRD under the v1beta1 contract
+  cluster.x-k8s.io/v1beta2: v1beta2   # the same under the v1beta2 contract
 ```
 
 Without the `v1beta1` label the CAPI cluster controller errors with:
 > `cannot find any versions matching contract "cluster.x-k8s.io/v1beta1" … as contract version label(s) are either missing or empty`
 
-Both labels are already set in the provider CRDs via the `+kubebuilder:metadata:labels` markers. No manual action needed.
-
-**3. `sigs.k8s.io/cluster-api/util` helpers use v1beta2 types internally**
-
-The CAPI Go module's `util.GetOwnerCluster`, `util.GetOwnerMachine`, and `util.GetClusterFromMetadata` helpers always fetch objects via `cluster.x-k8s.io/v1beta2`, which is not served by the API server (see constraint 2). Using these helpers directly causes:
-> `no matches for kind "Cluster" in version "cluster.x-k8s.io/v1beta2"`
-
-Workaround: the provider replaces these calls with inline ownerReference inspection and direct `client.Get` calls using `v1beta1` types — no util package dependency in the reconcile path.
+Both labels are set through the `+kubebuilder:metadata:labels` markers. No manual action needed.
 
 **4. CAPI core manager lacks RBAC access to provider resources**
 
@@ -92,7 +124,7 @@ The controller reads all site-specific configuration from two Kubernetes resourc
 
 | Key | Description |
 |---|---|
-| `URL` | Base URL of the Waldur API (e.g. `https://waldur.example.com/api/`) |
+| `URL` | Waldur host, without `/api` (e.g. `https://waldur.example.com`). The client's request paths already start with `/api/`, so `.../api/` makes every call 404 on `/api/api/...` |
 | `TOKEN` | Waldur API token for the service account used to place VM orders |
 
 ### `waldur-controller-config` (ConfigMap) — optional keys

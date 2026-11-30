@@ -34,3 +34,18 @@ config/manager/waldur-api-secret.env
 config/manager/waldur-controller-config.env
 
 *.DS_Store
+
+# Local credentials, kubeconfigs and scratch output — never commit
+.env
+.env.*
+*.rc
+*credentials*.yaml
+*-creds.txt
+cluster-keys.json
+*kubeconfig*.yaml
+dist/
+
+# Local tool state
+.zed/
+.claude/settings.local.json
+.claude/worktrees/

@@ -59,5 +59,5 @@ type WaldurMachineTemplateList struct {
 }
 
 func init() {
-	SchemeBuilder.Register(&WaldurMachineTemplate{}, &WaldurMachineTemplateList{})
+	objectTypes = append(objectTypes, &WaldurMachineTemplate{}, &WaldurMachineTemplateList{})
 }
