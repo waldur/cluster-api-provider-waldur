@@ -44,7 +44,9 @@
 #   MODE (plain), CAPI_VERSION (v1.10.6), KIND_CLUSTER (capw-<version>), KIND_NODE_IMAGE,
 #   NAMESPACE (capw-test), NAME (capw-local), DC_NAME (capw-local-test),
 #   WAIT_TIMEOUT seconds (1800), GITHUB_TOKEN (avoids GitHub rate limits in clusterctl),
-#   RANCHER_URL (https://rancher.example.invalid), VAULT_IMAGE (hashicorp/vault:1.18.3)
+#   RANCHER_URL (https://rancher.example.invalid), VAULT_IMAGE (hashicorp/vault:1.18.3),
+#   VAULT_MOUNT (secret): the KV v2 mount for the registration token; enabled if missing.
+#   Set it to the mount your Vault uses (the Crossplane compositions use secrets).
 #
 # This creates REAL resources in Waldur: a project <customer-slug>_<DC_NAME>, an
 # OpenStack tenant and a VM. "delete" terminates them and deletes the project. Choose a
@@ -71,8 +73,9 @@ VAULT_IMAGE="${VAULT_IMAGE:-hashicorp/vault:1.18.3}"
 RANCHER_URL="${RANCHER_URL:-https://rancher.example.invalid}"
 CLUSTER_ROLE="${NAME}-role"
 CONTROLLER_ROLE="waldur-capi-controller"
-TOKEN_KV_PATH="secret/capw-local/rancher/${NAME}"     # as written with "vault kv put"
-TOKEN_API_PATH="secret/data/capw-local/rancher/${NAME}" # as read over the HTTP API
+VAULT_MOUNT="${VAULT_MOUNT:-secret}"
+TOKEN_SUBPATH="capw-local/rancher/${NAME}"                # as written with "vault kv put -mount"
+TOKEN_API_PATH="${VAULT_MOUNT}/data/${TOKEN_SUBPATH}"     # as read over the HTTP API
 FAKE_TOKEN="capw-local-fake-registration-token"
 
 case "${MODE}" in plain | rancher) ;; *) echo "error: MODE must be plain or rancher" >&2; exit 2 ;; esac
@@ -162,16 +165,19 @@ setup_vault() {
 
   log "Configuring Vault like the Crossplane compositions would"
   vault_cli auth list | grep -q '^approle/' || vault_cli auth enable approle >/dev/null
-  # ManagedKubernetesClusterOffering: the registration token, KV v2 at secret/.
-  vault_cli kv put "${TOKEN_KV_PATH}" clusterToken="${FAKE_TOKEN}" >/dev/null
+  # ManagedKubernetesClusterOffering: the registration token, on a KV v2 mount. Dev mode
+  # only has secret/, so another mount (the compositions use secrets/) is enabled here.
+  vault_cli secrets list | grep -q "^${VAULT_MOUNT}/ " ||
+    vault_cli secrets enable -path="${VAULT_MOUNT}" kv-v2 >/dev/null
+  vault_cli kv put -mount="${VAULT_MOUNT}" "${TOKEN_SUBPATH}" clusterToken="${FAKE_TOKEN}" >/dev/null
   # ManagedKubernetesVaultOffering: a cluster role that can only read that token.
   vault_cli policy write "${NAME}-bootstrap" - >/dev/null <<EOF
 path "${TOKEN_API_PATH}" {
   capabilities = ["read"]
 }
 EOF
-  vault_cli write "auth/approle/role/${CLUSTER_ROLE}" token_policies="${NAME}-bootstrap" \
-    secret_id_num_uses=1 secret_id_ttl=1h token_ttl=10m >/dev/null
+  vault_cli write "auth/approle/role/${CLUSTER_ROLE}" token_policies="default,${NAME}-bootstrap" \
+    secret_id_num_uses=1 secret_id_ttl=1h token_ttl=10m token_max_ttl=10m token_num_uses=2 >/dev/null
   # The controller identity: may only mint and revoke SecretIDs.
   vault_cli policy write "${CONTROLLER_ROLE}" - >/dev/null <<'EOF'
 path "auth/approle/role/+/secret-id" {
