@@ -88,6 +88,7 @@ CAPI_VERSION=v1.12.5 hack/local-capi-test.sh all   # v1beta2 contract
 
 ```sh
 MODE=rancher CAPI_VERSION=v1.10.6 hack/local-capi-test.sh all
+MODE=rancher VAULT_MOUNT=secrets hack/local-capi-test.sh all   # token on a secrets/ mount, as the Crossplane compositions use
 ```
 
 Each step (`up`, `run`, `apply`, `wait`, `check`, `status`, `logs`, `delete`, `down`) also runs on its own, and `hack/local-capi-test.sh` with no arguments prints the full usage. The script needs `kind`, `kubectl`, `curl` and Docker, plus `jq` in rancher mode; Go is optional, as the manager runs in a `golang` container when Go is missing.
