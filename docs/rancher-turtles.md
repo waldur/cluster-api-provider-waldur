@@ -204,7 +204,7 @@ Enable Kubernetes auth by setting `VAULT_K8S_ROLE` in the ConfigMap (see install
 
 ### `metadata.yaml`
 
-Already committed to the repo root. Update `releaseSeries` when adding a new minor version:
+Already committed to the repo root. Add a `releaseSeries` entry **before** tagging the first release of a new minor version: clusterctl and Turtles reject a release whose major.minor is not listed.
 
 ```yaml
 apiVersion: clusterctl.cluster.x-k8s.io/v1alpha3
@@ -212,23 +212,29 @@ releaseSeries:
   - major: 0
     minor: 1
     contract: v1beta1
+  - major: 0
+    minor: 2
+    contract: v1beta1
 ```
 
 > **Note:** The provider declares both `cluster.x-k8s.io/v1beta1: v1beta2` and `cluster.x-k8s.io/v1beta2: v1beta2` labels on its CRDs. The v1beta1 label is required for CAPI core to match the infrastructure CRD when reconciling v1beta1 Cluster objects; without it the CAPI cluster controller cannot set the OwnerRef. The `contract: v1beta1` in `metadata.yaml` is a separate Turtles pre-flight workaround. Both labels are needed regardless of CAPI core version — even Turtles v0.26.x (CAPI v1.12.x) serves only `cluster.x-k8s.io/v1beta1` at runtime.
 
 ### Creating a release
 
-Push a tag — CI handles everything automatically:
+Tag a commit on `main` in GitLab — CI handles everything automatically:
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+git fetch origin
+git tag -a v0.2.1 -m v0.2.1 origin/main
+git push origin v0.2.1
 ```
 
-The `.github/workflows/release.yml` workflow will:
-1. Build and push the image to `ghcr.io/waldur/cluster-api-provider-waldur:v0.1.0`
-2. Run `make build-installer` to generate `dist/install.yaml` with the correct image tag
-3. Create a GitHub release with `dist/install.yaml` and `metadata.yaml` as assets
+The tag pipeline in `.gitlab-ci.yml` will:
+1. `build-and-push`: build and push the image to `ghcr.io/waldur/cluster-api-provider-waldur:v0.2.1`
+2. `github-release`: run `make build-installer` to generate `dist/install.yaml` with that image tag
+3. `github-release`: create the GitHub release with `dist/install.yaml` and `metadata.yaml` as assets
+
+The GitHub mirror copies branches, not tags, so the release job creates the tag on GitHub at the tagged commit. That commit must be on `main`. A tag pipeline runs the `.gitlab-ci.yml` of the tagged commit: if a release job fails because of the CI file itself, fix it on `main` and push a new tag rather than retrying.
 
 ---
 
@@ -320,7 +326,7 @@ metadata:
 spec:
   name: waldur
   type: infrastructure
-  version: v0.1.9
+  version: v0.2.1
   fetchConfig:
     url: "https://github.com/waldur/cluster-api-provider-waldur/releases/latest/install.yaml"
 EOF
