@@ -106,11 +106,27 @@ github-release:
     - build-and-push
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v/'
+  variables:
+    GH_VERSION: "2.106.1"
+    GH_SHA256: "1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d"
+    GITHUB_REPO: waldur/cluster-api-provider-waldur
   before_script:
-    - curl -fsSL https://github.com/cli/cli/releases/latest/download/gh_2.63.0_linux_amd64.tar.gz -o /tmp/gh.tar.gz
+    - curl -fsSL -o /tmp/gh.tar.gz "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz"
+    - echo "${GH_SHA256}  /tmp/gh.tar.gz" | sha256sum -c -
     - tar -xzf /tmp/gh.tar.gz -C /tmp
-    - mv /tmp/gh_*_linux_amd64/bin/gh /usr/local/bin/gh
+    - install -m 0755 "/tmp/gh_${GH_VERSION}_linux_amd64/bin/gh" /usr/local/bin/gh
+    - gh --version
   script:
-    - make build-installer IMG=$IMG
+    - test -n "$IMG" || { echo "IMG is empty; build-and-push did not pass it on"; exit 1; }
+    - make build-installer IMG="$IMG"
     - export GH_TOKEN="$GITHUB_TOKEN"
-    - gh release create "$CI_COMMIT_TAG" dist/install.yaml metadata.yaml --generate-notes --repo waldur/cluster-api-provider-waldur
+    # The GitHub mirror copies branches only, so the tag does not exist there yet:
+    # --target creates it on the tagged commit rather than on the head of GitHub's main.
+    # Re-running the job replaces the assets of an existing release instead of failing.
+    - |
+      if gh release view "$CI_COMMIT_TAG" --repo "$GITHUB_REPO" >/dev/null 2>&1; then
+        gh release upload "$CI_COMMIT_TAG" dist/install.yaml metadata.yaml --clobber --repo "$GITHUB_REPO"
+      else
+        gh release create "$CI_COMMIT_TAG" dist/install.yaml metadata.yaml \
+          --target "$CI_COMMIT_SHA" --title "$CI_COMMIT_TAG" --generate-notes --repo "$GITHUB_REPO"
+      fi

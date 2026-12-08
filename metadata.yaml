@@ -7,3 +7,6 @@ releaseSeries:
     # even on CAPI operator versions that fully support them. Safe to change to v1beta2 once
     # Turtles' validation is updated.
     contract: v1beta1
+  - major: 0
+    minor: 2
+    contract: v1beta1
