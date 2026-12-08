@@ -22,6 +22,7 @@ import (
 	"flag"
 	"net/http"
 	"os"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -229,6 +230,9 @@ func main() {
 	if err != nil {
 		os.Exit(1)
 	}
+	waldurInfoCtx, cancelWaldurInfo := context.WithTimeout(context.Background(), 15*time.Second)
+	logWaldurConnection(waldurInfoCtx, waldur, waldurApiUrl)
+	cancelWaldurInfo()
 
 	// Determine the namespace the controller runs in.
 	// Set via the Downward API in the Deployment spec; fallback to the default install namespace.
