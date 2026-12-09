@@ -286,7 +286,7 @@ cmd_run() {
       cd "${REPO_ROOT}"
       if [[ -n "${vault_addr}" ]]; then export VAULT_ADDR="${vault_addr}"; else unset VAULT_ADDR; fi
       unset VAULT_K8S_ROLE VAULT_APPROLE_SECRET
-      POD_NAMESPACE="${NAMESPACE}" nohup go run ./cmd/main.go "${flags[@]}" >"${STATE_DIR}/manager.log" 2>&1 &
+      POD_NAMESPACE="${NAMESPACE}" nohup go run ./cmd "${flags[@]}" >"${STATE_DIR}/manager.log" 2>&1 &
       echo $! >"${STATE_DIR}/manager.pid"
     )
   else
@@ -307,7 +307,7 @@ cmd_run() {
       -e KUBECONFIG="/src/${internal_kubeconfig}" -e GOFLAGS=-buildvcs=false \
       -e POD_NAMESPACE="${NAMESPACE}" -e WALDUR_API_URL="${url}" -e WALDUR_API_TOKEN \
       ${vault_env[@]+"${vault_env[@]}"} \
-      golang:1.26 go run ./cmd/main.go "${flags[@]}" >/dev/null
+      golang:1.26 go run ./cmd "${flags[@]}" >/dev/null
     (docker logs -f "${MANAGER_CONTAINER}" >"${STATE_DIR}/manager.log" 2>&1 &)
   fi
 
