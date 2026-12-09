@@ -97,7 +97,7 @@ func parseCloudConfig(data []byte, what string) (*cloudConfig, error) {
 
 func withoutHeader(comment string) string {
 	var kept []string
-	for _, line := range strings.Split(comment, "\n") {
+	for line := range strings.SplitSeq(comment, "\n") {
 		if t := strings.TrimSpace(line); t != cloudConfigHeader && t != jinjaHeader {
 			kept = append(kept, line)
 		}
