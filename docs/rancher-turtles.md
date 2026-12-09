@@ -134,7 +134,7 @@ The controller reads all site-specific configuration from two Kubernetes resourc
 | `VAULT_ADDR` | No | URL of the Vault server. When absent, Vault integration is disabled and bootstrap cloud-init is passed through verbatim. |
 | `VAULT_APPROLE_SECRET` | No | Name of the Kubernetes Secret (in the provider namespace) holding `role_id` and `secret_id` for AppRole auth. Defaults to `waldur-vault-approle`. Used when `VAULT_K8S_ROLE` is not set. |
 | `VAULT_K8S_ROLE` | No | Opt-in: Vault Kubernetes auth role name. Requires Vault to reach the Rancher cluster's Kubernetes API server on port 6443. Mutually exclusive with AppRole auth. |
-| `BASE_TEMPLATE_CONFIGMAP` | No | Name of a ConfigMap (in the same namespace) containing a `cloud-init.yaml` key with static OS-level cloud-init sections merged into every node's user-data. |
+| `BASE_TEMPLATE_CONFIGMAP` | No | Name of a ConfigMap (in the same namespace) containing a `cloud-init.yaml` key with static OS-level cloud-init sections merged into every node's user-data. On the Rancher-agent path the provider installs `rancher-system-agent` itself, after the template's `runcmd` steps: use them for OS preparation (kernel modules, sysctls, disks), and do not reboot there. |
 
 ---
 

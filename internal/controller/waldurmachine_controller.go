@@ -625,6 +625,7 @@ func (r *WaldurMachineReconciler) buildUserDataWithRancherAgent(ctx context.Cont
 			SecretID:   secretID,
 		},
 		RancherURL: rancherURL,
+		NodeType:   waldurMachine.Spec.NodeType,
 	})
 	if err != nil {
 		_ = r.VaultClient.RevokeSecretID(ctx, roleName, secretID)
