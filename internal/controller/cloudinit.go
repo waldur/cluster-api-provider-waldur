@@ -18,6 +18,7 @@ package controller
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/pkg/errors"
 	"go.yaml.in/yaml/v3"
@@ -143,13 +144,14 @@ func rancherRoleFlags(nodeType infrastructurev1beta2.NodeType) string {
 //
 // The cloud-init:
 //  1. Writes AppRole credentials to /etc/vault/{role-id,secret-id}.
-//  2. Runs the base template's runcmd steps (OS preparation) first.
-//  3. Runs vault-fetch-rancher-registration.sh, which authenticates to Vault,
+//  2. Runs vault-fetch-rancher-registration.sh first, which authenticates to Vault,
 //     fetches the Rancher registration token, writes /etc/rancher-agent/config.yaml,
 //     and deletes the Vault credentials from disk.
-//  4. Only if that succeeded, runs rancher-system-agent-install.sh, which downloads
-//     system-agent-install.sh from Rancher and registers the node with the roles of
-//     its node type. That script installs, enables and starts rancher-system-agent.
+//  3. Runs the base template's runcmd steps (OS preparation).
+//  4. Runs rancher-system-agent-install.sh, which stops if step 2 wrote no config,
+//     downloads system-agent-install.sh from Rancher and registers the node with the
+//     roles of its node type. That script installs, enables and starts
+//     rancher-system-agent; the agent config with the token is then deleted.
 func BuildRancherAgentUserData(in RancherAgentInput) (string, error) {
 	var static CloudInit
 	if len(in.StaticCloudInit) > 0 {
@@ -167,6 +169,9 @@ set -eu
 VAULT_ADDR="%s"
 VAULT_SECRET_PATH="%s"
 RANCHER_URL="%s"
+# Retry transient failures (connection refused, timeouts, 5xx) while the network
+# settles at first boot, but never wait forever. 4xx answers are not retried.
+CURL_OPTS="--retry 10 --retry-delay 5 --retry-connrefused --connect-timeout 10 --max-time 60"
 
 ROLE_ID=$(cat /etc/vault/role-id)
 SECRET_ID=$(cat /etc/vault/secret-id)
@@ -175,7 +180,7 @@ SECRET_ID=$(cat /etc/vault/secret-id)
 # otherwise reports the status and Vault's error body and exits.
 vault_call() {
   what="$1"; shift
-  out=$(curl -sS -w '\n%%{http_code}' "$@") || {
+  out=$(curl -sS ${CURL_OPTS} -w '\n%%{http_code}' "$@") || {
     echo "[ERROR] ${what}: cannot reach Vault at ${VAULT_ADDR}" >&2; exit 1; }
   code=$(printf '%%s\n' "${out}" | tail -n 1)
   body=$(printf '%%s\n' "${out}" | sed '$d')
@@ -206,7 +211,7 @@ printf 'token: %%s\nurl: %%s\n' "${RANCHER_TOKEN}" "${RANCHER_URL}" > /etc/ranch
 echo "[INFO] Rancher registration token written to /etc/rancher-agent/config.yaml"
 
 rm -f /etc/vault/role-id /etc/vault/secret-id
-`, in.VaultParams.Addr, in.VaultParams.SecretPath, in.RancherURL)
+`, in.VaultParams.Addr, in.VaultParams.SecretPath, strings.TrimRight(in.RancherURL, "/"))
 
 	installScript := fmt.Sprintf(`#!/bin/sh
 # Register this node with Rancher: system-agent-install.sh installs, enables and
@@ -214,15 +219,29 @@ rm -f /etc/vault/role-id /etc/vault/secret-id
 set -eu
 
 CFG=/etc/rancher-agent/config.yaml
-TOKEN=$(sed -n 's/^token: //p' "${CFG}")
-URL=$(sed -n 's/^url: //p' "${CFG}")
-[ -n "${TOKEN}" ] && [ -n "${URL}" ] || { echo "[ERROR] ${CFG} lacks token or url" >&2; exit 1; }
+[ -f "${CFG}" ] || { echo "[ERROR] ${CFG} is missing: the Vault fetch did not succeed" >&2; exit 1; }
+# Passed in the environment, which system-agent-install.sh reads, so the
+# registration token never appears in the process list.
+CATTLE_TOKEN=$(sed -n 's/^token: //p' "${CFG}")
+CATTLE_SERVER=$(sed -n 's/^url: //p' "${CFG}")
+[ -n "${CATTLE_TOKEN}" ] && [ -n "${CATTLE_SERVER}" ] || { echo "[ERROR] ${CFG} lacks token or url" >&2; exit 1; }
+export CATTLE_TOKEN CATTLE_SERVER
 
-curl -fsSL "${URL}/system-agent-install.sh" -o /tmp/system-agent-install.sh || {
-  echo "[ERROR] cannot download ${URL}/system-agent-install.sh" >&2; exit 1; }
-sh /tmp/system-agent-install.sh --server "${URL}" --label 'cattle.io/os=linux' \
-  --token "${TOKEN}" %s
-rm -f /tmp/system-agent-install.sh
+INSTALLER=$(mktemp)
+trap 'rm -f "${INSTALLER}"' EXIT
+curl -fsSL --retry 10 --retry-delay 5 --retry-connrefused --connect-timeout 10 --max-time 120 \
+  "${CATTLE_SERVER}/system-agent-install.sh" -o "${INSTALLER}" || {
+  echo "[ERROR] cannot download ${CATTLE_SERVER}/system-agent-install.sh" >&2; exit 1; }
+
+attempt=1
+until sh "${INSTALLER}" --label 'cattle.io/os=linux' %s; do
+  [ "${attempt}" -ge 3 ] && { echo "[ERROR] system-agent-install.sh failed ${attempt} times" >&2; exit 1; }
+  attempt=$((attempt + 1))
+  sleep 15
+done
+
+# The agent is registered: the registration token is no longer needed on disk.
+rm -f "${CFG}"
 echo "[INFO] rancher-system-agent installed with roles: %s"
 `, rancherRoleFlags(in.NodeType), rancherRoleFlags(in.NodeType))
 
@@ -249,12 +268,14 @@ echo "[INFO] rancher-system-agent installed with roles: %s"
 		},
 	}
 
-	// One runcmd entry, so the install never runs after a failed fetch: cloud-init
-	// runs every runcmd entry even when an earlier one fails. It comes after the base
-	// template's steps, so OS preparation (modules, sysctls, disks) is done first.
+	// The fetch runs first, so the single-use SecretID is spent and deleted before the
+	// base template's steps run and cannot expire during a slow OS preparation. The
+	// install runs last, after that preparation (modules, sysctls, disks), and stops
+	// on its own when the fetch did not write the agent config.
+	runCmd := append([]any{rancherFetchScriptPath}, static.RunCmd...)
 	merged := CloudInit{
 		WriteFiles: append(rancherFiles, static.WriteFiles...),
-		RunCmd:     append(static.RunCmd, rancherFetchScriptPath+" && "+rancherInstallScriptPath),
+		RunCmd:     append(runCmd, rancherInstallScriptPath),
 		BootCmd:    static.BootCmd,
 	}
 
