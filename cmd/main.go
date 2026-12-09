@@ -255,6 +255,14 @@ func main() {
 		}
 		if data, ok := cm.Data["cloud-init.yaml"]; ok {
 			baseTemplate = []byte(data)
+			warnings, err := controller.ValidateBaseTemplate(baseTemplate)
+			if err != nil {
+				setupLog.Error(err, "Base cloud-init template cannot be used", "configmap", baseTemplateConfigMap)
+				os.Exit(1)
+			}
+			for _, w := range warnings {
+				setupLog.Info("Base cloud-init template warning", "configmap", baseTemplateConfigMap, "warning", w)
+			}
 			setupLog.Info("Loaded base cloud-init template", "configmap", baseTemplateConfigMap, "bytes", len(baseTemplate))
 		} else {
 			setupLog.Info("ConfigMap has no cloud-init.yaml key, base template not loaded", "configmap", baseTemplateConfigMap)

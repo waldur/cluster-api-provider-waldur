@@ -71,17 +71,24 @@ type MergeInput struct {
 // All other content is preserved: TLS certificates, server URL, install commands,
 // node labels and taints, preRKE2Commands and postRKE2Commands.
 func stripRKE2Token(rawCloudInit []byte) (sanitised []byte, token string, err error) {
-	var ci CloudInit
-	if err := yaml.Unmarshal(rawCloudInit, &ci); err != nil {
-		return nil, "", fmt.Errorf("failed to parse bootstrap cloud-init: %w", err)
+	ci, err := parseCloudConfig(rawCloudInit, "bootstrap")
+	if err != nil {
+		return nil, "", err
 	}
-
-	for i, f := range ci.WriteFiles {
-		if f.Path != rke2ConfigPath {
+	files, err := ci.list(keyWriteFiles)
+	if err != nil {
+		return nil, "", fmt.Errorf("bootstrap cloud-init: %w", err)
+	}
+	for _, f := range files {
+		if path := mappingValue(f, "path"); path == nil || path.Value != rke2ConfigPath {
 			continue
 		}
+		content := mappingValue(f, "content")
+		if content == nil {
+			return nil, "", errors.New("embedded rke2 config has no content")
+		}
 		var rke2cfg map[string]any
-		if err := yaml.Unmarshal([]byte(f.Content), &rke2cfg); err != nil {
+		if err := yaml.Unmarshal([]byte(content.Value), &rke2cfg); err != nil {
 			return nil, "", fmt.Errorf("failed to parse embedded rke2 config: %w", err)
 		}
 		if t, ok := rke2cfg["token"].(string); ok {
@@ -95,12 +102,12 @@ func stripRKE2Token(rawCloudInit []byte) (sanitised []byte, token string, err er
 		if err != nil {
 			return nil, "", err
 		}
-		ci.WriteFiles[i].Content = string(updated)
+		content.Value = string(updated)
 		break
 	}
 
-	out, err := yaml.Marshal(ci)
-	return out, token, err
+	out, err := ci.render()
+	return []byte(out), token, err
 }
 
 // RancherVaultParams holds the per-node Vault AppRole credentials for rancher-system-agent delivery.
@@ -153,11 +160,12 @@ func rancherRoleFlags(nodeType infrastructurev1beta2.NodeType) string {
 //     roles of its node type. That script installs, enables and starts
 //     rancher-system-agent; the agent config with the token is then deleted.
 func BuildRancherAgentUserData(in RancherAgentInput) (string, error) {
-	var static CloudInit
-	if len(in.StaticCloudInit) > 0 {
-		if err := yaml.Unmarshal(in.StaticCloudInit, &static); err != nil {
-			return "", fmt.Errorf("failed to parse static cloud-init: %w", err)
-		}
+	static, err := parseCloudConfig(in.StaticCloudInit, "base template")
+	if err != nil {
+		return "", err
+	}
+	if err := checkOwnedPaths(static, "base template"); err != nil {
+		return "", err
 	}
 
 	// Errors print Vault's HTTP status and its error body. Neither request's response
@@ -245,23 +253,23 @@ rm -f "${CFG}"
 echo "[INFO] rancher-system-agent installed with roles: %s"
 `, rancherRoleFlags(in.NodeType), rancherRoleFlags(in.NodeType))
 
-	rancherFiles := []CloudInitFile{
-		{
-			Path:        "/etc/vault/role-id",
+	rancherFiles := []any{
+		CloudInitFile{
+			Path:        vaultRoleIDPath,
 			Content:     in.VaultParams.RoleID + "\n",
 			Permissions: "0600",
 		},
-		{
-			Path:        "/etc/vault/secret-id",
+		CloudInitFile{
+			Path:        vaultSecretIDPath,
 			Content:     in.VaultParams.SecretID + "\n",
 			Permissions: "0600",
 		},
-		{
+		CloudInitFile{
 			Path:        rancherFetchScriptPath,
 			Permissions: "0700",
 			Content:     fetchScript,
 		},
-		{
+		CloudInitFile{
 			Path:        rancherInstallScriptPath,
 			Permissions: "0700",
 			Content:     installScript,
@@ -271,19 +279,27 @@ echo "[INFO] rancher-system-agent installed with roles: %s"
 	// The fetch runs first, so the single-use SecretID is spent and deleted before the
 	// base template's steps run and cannot expire during a slow OS preparation. The
 	// install runs last, after that preparation (modules, sysctls, disks), and stops
-	// on its own when the fetch did not write the agent config.
-	runCmd := append([]any{rancherFetchScriptPath}, static.RunCmd...)
-	merged := CloudInit{
-		WriteFiles: append(rancherFiles, static.WriteFiles...),
-		RunCmd:     append(runCmd, rancherInstallScriptPath),
-		BootCmd:    static.BootCmd,
-	}
-
-	out, err := yaml.Marshal(merged)
+	// on its own when the fetch did not write the agent config. Every other key of the
+	// base template (users, packages, disk_setup, mounts, ...) is kept as it is.
+	files, err := encodeNodes(rancherFiles...)
 	if err != nil {
 		return "", err
 	}
-	return "#cloud-config\n" + string(out), nil
+	fetch, err := encodeNodes(rancherFetchScriptPath)
+	if err != nil {
+		return "", err
+	}
+	install, err := encodeNodes(rancherInstallScriptPath)
+	if err != nil {
+		return "", err
+	}
+	if err := static.wrapList(keyWriteFiles, files, nil); err != nil {
+		return "", fmt.Errorf("base template cloud-init: %w", err)
+	}
+	if err := static.wrapList(keyRunCmd, fetch, install); err != nil {
+		return "", fmt.Errorf("base template cloud-init: %w", err)
+	}
+	return static.render()
 }
 
 // mergeCloudInit produces the final user_data from three sources:
@@ -297,37 +313,37 @@ echo "[INFO] rancher-system-agent installed with roles: %s"
 //  3. Vault additions — AppRole credential files and a token-fetch script prepended
 //     as the first runcmd step, ensuring the token is in place before RKE2 starts.
 func mergeCloudInit(in MergeInput) (string, error) {
-	var static, bootstrap CloudInit
-
-	if len(in.StaticCloudInit) > 0 {
-		if err := yaml.Unmarshal(in.StaticCloudInit, &static); err != nil {
-			return "", fmt.Errorf("failed to parse static cloud-init: %w", err)
-		}
+	merged, err := parseCloudConfig(in.StaticCloudInit, "base template")
+	if err != nil {
+		return "", err
 	}
-	if err := yaml.Unmarshal(in.BootstrapCloudInit, &bootstrap); err != nil {
-		return "", fmt.Errorf("failed to parse bootstrap cloud-init: %w", err)
+	if err := checkOwnedPaths(merged, "base template"); err != nil {
+		return "", err
 	}
-
-	merged := CloudInit{
-		WriteFiles: append(static.WriteFiles, bootstrap.WriteFiles...),
-		RunCmd:     append(static.RunCmd, bootstrap.RunCmd...),
-		BootCmd:    append(static.BootCmd, bootstrap.BootCmd...),
+	bootstrap, err := parseCloudConfig(in.BootstrapCloudInit, "bootstrap")
+	if err != nil {
+		return "", err
+	}
+	// The template's keys come first; lists in both (write_files, runcmd, bootcmd,
+	// packages, ...) are joined, and any other key in both is a conflict.
+	if err := merged.absorb(bootstrap, "base template", "bootstrap"); err != nil {
+		return "", err
 	}
 
 	// Prepend Vault credential files and the token-fetch script.
-	vaultFiles := []CloudInitFile{
-		{
-			Path:        "/etc/vault/role-id",
+	vaultFiles, err := encodeNodes(
+		CloudInitFile{
+			Path:        vaultRoleIDPath,
 			Content:     in.VaultParams.RoleID + "\n",
 			Permissions: "0600",
 		},
-		{
-			Path:        "/etc/vault/secret-id",
+		CloudInitFile{
+			Path:        vaultSecretIDPath,
 			Content:     in.VaultParams.SecretID + "\n",
 			Permissions: "0600",
 		},
-		{
-			Path:        "/var/opt/scripts/vault-fetch-rke2-token.sh",
+		CloudInitFile{
+			Path:        rke2FetchScriptPath,
 			Permissions: "0755",
 			Content: fmt.Sprintf(`#!/bin/bash
 # Fetch the RKE2 join token from Vault using AppRole credentials.
@@ -359,17 +375,21 @@ echo "[INFO] RKE2 join token injected into config."
 rm -f /etc/vault/role-id /etc/vault/secret-id
 `, in.VaultParams.Addr, in.VaultParams.SecretPath),
 		},
-	}
-	merged.WriteFiles = append(vaultFiles, merged.WriteFiles...)
-
-	// vault-fetch runs before all other runcmd steps
-	merged.RunCmd = append([]any{
-		"/var/opt/scripts/vault-fetch-rke2-token.sh",
-	}, merged.RunCmd...)
-
-	out, err := yaml.Marshal(merged)
+	)
 	if err != nil {
 		return "", err
 	}
-	return "#cloud-config\n" + string(out), nil
+	fetch, err := encodeNodes(rke2FetchScriptPath)
+	if err != nil {
+		return "", err
+	}
+
+	// The Vault files come first, and vault-fetch runs before all other runcmd steps.
+	if err := merged.wrapList(keyWriteFiles, vaultFiles, nil); err != nil {
+		return "", err
+	}
+	if err := merged.wrapList(keyRunCmd, fetch, nil); err != nil {
+		return "", err
+	}
+	return merged.render()
 }
