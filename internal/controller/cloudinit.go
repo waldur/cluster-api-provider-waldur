@@ -21,6 +21,8 @@ import (
 
 	"github.com/pkg/errors"
 	"go.yaml.in/yaml/v3"
+
+	infrastructurev1beta2 "github.com/waldur/cluster-api-provider-waldur/api/v1beta2"
 )
 
 const rke2ConfigPath = "/etc/rancher/rke2/config.yaml"
@@ -117,18 +119,37 @@ type RancherAgentInput struct {
 	// RancherURL is the Rancher server URL embedded directly in cloud-init.
 	// The VM uses this to write its rancher-agent config before starting the agent.
 	RancherURL string
+	// NodeType selects the Rancher roles the node registers with.
+	NodeType infrastructurev1beta2.NodeType
+}
+
+const (
+	rancherFetchScriptPath   = "/var/opt/scripts/vault-fetch-rancher-registration.sh"
+	rancherInstallScriptPath = "/var/opt/scripts/rancher-system-agent-install.sh"
+)
+
+// rancherRoleFlags maps a node type to the system-agent-install.sh role flags.
+// Control-plane nodes run etcd and the control plane; worker and storage nodes run workloads.
+func rancherRoleFlags(nodeType infrastructurev1beta2.NodeType) string {
+	if nodeType == infrastructurev1beta2.ControlPlaneNode {
+		return "--etcd --controlplane"
+	}
+	return "--worker"
 }
 
 // BuildRancherAgentUserData produces the final user_data for a VM that uses
 // rancher-system-agent to join the cluster. The agent connects outbound to Rancher
-// on port 443 and receives its node plan (RKE2 role, join token, server URL).
+// on port 443 and receives its node plan (RKE2 version, join token, server URL).
 //
 // The cloud-init:
 //  1. Writes AppRole credentials to /etc/vault/{role-id,secret-id}.
-//  2. Runs vault-fetch-rancher-registration.sh which authenticates to Vault,
+//  2. Runs the base template's runcmd steps (OS preparation) first.
+//  3. Runs vault-fetch-rancher-registration.sh, which authenticates to Vault,
 //     fetches the Rancher registration token, writes /etc/rancher-agent/config.yaml,
 //     and deletes the Vault credentials from disk.
-//  3. Installs and starts rancher-system-agent via the registration URL.
+//  4. Only if that succeeded, runs rancher-system-agent-install.sh, which downloads
+//     system-agent-install.sh from Rancher and registers the node with the roles of
+//     its node type. That script installs, enables and starts rancher-system-agent.
 func BuildRancherAgentUserData(in RancherAgentInput) (string, error) {
 	var static CloudInit
 	if len(in.StaticCloudInit) > 0 {
@@ -137,10 +158,11 @@ func BuildRancherAgentUserData(in RancherAgentInput) (string, error) {
 		}
 	}
 
+	// Errors print Vault's HTTP status and its error body. Neither request's response
+	// is printed on success: the login returns a Vault token, the read the Rancher token.
 	fetchScript := fmt.Sprintf(`#!/bin/sh
-# Fetch Rancher registration token from Vault using AppRole credentials.
-# Runs as runcmd[0] — before rancher-system-agent starts.
-set -e
+# Fetch the Rancher registration token from Vault using AppRole credentials.
+set -eu
 
 VAULT_ADDR="%s"
 VAULT_SECRET_PATH="%s"
@@ -149,22 +171,60 @@ RANCHER_URL="%s"
 ROLE_ID=$(cat /etc/vault/role-id)
 SECRET_ID=$(cat /etc/vault/secret-id)
 
-VAULT_TOKEN=$(curl -sf "${VAULT_ADDR}/v1/auth/approle/login" \
-  --data "{\"role_id\":\"${ROLE_ID}\",\"secret_id\":\"${SECRET_ID}\"}" \
-  | grep -o '"client_token":"[^"]*"' | sed 's/"client_token":"//;s/"//')
-[ -z "${VAULT_TOKEN}" ] && { echo "[ERROR] Vault login failed"; exit 1; }
+# vault_call <description> <curl args...>: prints the response body on HTTP 200,
+# otherwise reports the status and Vault's error body and exits.
+vault_call() {
+  what="$1"; shift
+  out=$(curl -sS -w '\n%%{http_code}' "$@") || {
+    echo "[ERROR] ${what}: cannot reach Vault at ${VAULT_ADDR}" >&2; exit 1; }
+  code=$(printf '%%s\n' "${out}" | tail -n 1)
+  body=$(printf '%%s\n' "${out}" | sed '$d')
+  if [ "${code}" != "200" ]; then
+    echo "[ERROR] ${what}: HTTP ${code} from ${VAULT_ADDR}: ${body}" >&2; exit 1
+  fi
+  printf '%%s' "${body}"
+}
 
-RANCHER_TOKEN=$(curl -sf "${VAULT_ADDR}/v1/${VAULT_SECRET_PATH}" \
-  -H "X-Vault-Token: ${VAULT_TOKEN}" \
-  | grep -o '"clusterToken":"[^"]*"' | sed 's/"clusterToken":"//;s/"//')
-[ -z "${RANCHER_TOKEN}" ] && { echo "[ERROR] Failed to fetch Rancher token from Vault"; exit 1; }
+# json_string <json> <key>: the first string value of <key>, compact or spaced JSON.
+json_string() {
+  printf '%%s' "$1" | grep -o "\"$2\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/'
+}
+
+LOGIN=$(vault_call "Vault AppRole login" "${VAULT_ADDR}/v1/auth/approle/login" \
+  --data "{\"role_id\":\"${ROLE_ID}\",\"secret_id\":\"${SECRET_ID}\"}")
+VAULT_TOKEN=$(json_string "${LOGIN}" client_token)
+[ -n "${VAULT_TOKEN}" ] || { echo "[ERROR] Vault AppRole login: no client_token in the response" >&2; exit 1; }
+
+SECRET=$(vault_call "Vault read ${VAULT_SECRET_PATH}" "${VAULT_ADDR}/v1/${VAULT_SECRET_PATH}" \
+  -H "X-Vault-Token: ${VAULT_TOKEN}")
+RANCHER_TOKEN=$(json_string "${SECRET}" clusterToken)
+[ -n "${RANCHER_TOKEN}" ] || { echo "[ERROR] Vault read ${VAULT_SECRET_PATH}: no clusterToken key" >&2; exit 1; }
 
 mkdir -p /etc/rancher-agent
+umask 077
 printf 'token: %%s\nurl: %%s\n' "${RANCHER_TOKEN}" "${RANCHER_URL}" > /etc/rancher-agent/config.yaml
 echo "[INFO] Rancher registration token written to /etc/rancher-agent/config.yaml"
 
 rm -f /etc/vault/role-id /etc/vault/secret-id
 `, in.VaultParams.Addr, in.VaultParams.SecretPath, in.RancherURL)
+
+	installScript := fmt.Sprintf(`#!/bin/sh
+# Register this node with Rancher: system-agent-install.sh installs, enables and
+# starts rancher-system-agent, which then receives its plan from Rancher.
+set -eu
+
+CFG=/etc/rancher-agent/config.yaml
+TOKEN=$(sed -n 's/^token: //p' "${CFG}")
+URL=$(sed -n 's/^url: //p' "${CFG}")
+[ -n "${TOKEN}" ] && [ -n "${URL}" ] || { echo "[ERROR] ${CFG} lacks token or url" >&2; exit 1; }
+
+curl -fsSL "${URL}/system-agent-install.sh" -o /tmp/system-agent-install.sh || {
+  echo "[ERROR] cannot download ${URL}/system-agent-install.sh" >&2; exit 1; }
+sh /tmp/system-agent-install.sh --server "${URL}" --label 'cattle.io/os=linux' \
+  --token "${TOKEN}" %s
+rm -f /tmp/system-agent-install.sh
+echo "[INFO] rancher-system-agent installed with roles: %s"
+`, rancherRoleFlags(in.NodeType), rancherRoleFlags(in.NodeType))
 
 	rancherFiles := []CloudInitFile{
 		{
@@ -178,19 +238,24 @@ rm -f /etc/vault/role-id /etc/vault/secret-id
 			Permissions: "0600",
 		},
 		{
-			Path:        "/var/opt/scripts/vault-fetch-rancher-registration.sh",
-			Permissions: "0755",
+			Path:        rancherFetchScriptPath,
+			Permissions: "0700",
 			Content:     fetchScript,
+		},
+		{
+			Path:        rancherInstallScriptPath,
+			Permissions: "0700",
+			Content:     installScript,
 		},
 	}
 
+	// One runcmd entry, so the install never runs after a failed fetch: cloud-init
+	// runs every runcmd entry even when an earlier one fails. It comes after the base
+	// template's steps, so OS preparation (modules, sysctls, disks) is done first.
 	merged := CloudInit{
 		WriteFiles: append(rancherFiles, static.WriteFiles...),
-		RunCmd: append([]any{
-			"/var/opt/scripts/vault-fetch-rancher-registration.sh",
-			"systemctl enable --now rancher-system-agent",
-		}, static.RunCmd...),
-		BootCmd: static.BootCmd,
+		RunCmd:     append(static.RunCmd, rancherFetchScriptPath+" && "+rancherInstallScriptPath),
+		BootCmd:    static.BootCmd,
 	}
 
 	out, err := yaml.Marshal(merged)
