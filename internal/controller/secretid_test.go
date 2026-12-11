@@ -102,10 +102,14 @@ func TestCreateVMMintsNoSecretIDWhileTenantIsNotReady(t *testing.T) {
 }
 
 func TestCreateVMRevokesSecretIDWhenOrderCannotBeBuilt(t *testing.T) {
-	// Waldur knows no project with the tenant's slug, so buildOrderPayload fails after the
-	// SecretID has been minted.
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	// Waldur knows the project and no VM in it, but no offering with the tenant's slug, so
+	// buildOrderPayload fails after the SecretID has been minted.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/projects/" {
+			_, _ = w.Write([]byte(testProjectJSON))
+			return
+		}
 		_, _ = w.Write([]byte("[]"))
 	}))
 	defer srv.Close()

@@ -21,6 +21,8 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
+	"strings"
 
 	uuid "github.com/google/uuid"
 	openapitypes "github.com/oapi-codegen/runtime/types"
@@ -351,4 +353,89 @@ func isOrderTerminal(state waldurclient.OrderState) bool {
 	return state == waldurclient.OrderStateDone ||
 		state == waldurclient.OrderStateErred ||
 		state == waldurclient.OrderStateCanceled
+}
+
+// liveResourceStates are the marketplace resource states of a resource that still exists
+// and is not on its way out.
+var liveResourceStates = []waldurclient.ResourceState{
+	waldurclient.ResourceStateCreating,
+	waldurclient.ResourceStateOK,
+	waldurclient.ResourceStateErred,
+	waldurclient.ResourceStateUpdating,
+}
+
+// existingResource is a live marketplace resource found by findLiveVM.
+type existingResource struct {
+	Uuid  string
+	State waldurclient.ResourceState
+}
+
+// errAmbiguousResource marks a lookup that found more than one live resource with the
+// name: the controller cannot tell which one is its own, so it must neither adopt one nor
+// order another.
+var errAmbiguousResource = errors.New("more than one live resource has this name")
+
+// findLiveVM returns the live VM named name in the project, or nil if there is none. The
+// WaldurMachine controller calls it before ordering a VM, so that a VM ordered earlier is
+// adopted instead of ordered twice: after a status write that failed or an order whose
+// outcome was uncertain, the VM exists in Waldur but not in the object's status.
+func findLiveVM(
+	ctx context.Context, waldur waldurclient.ClientWithResponses, projectUuid openapitypes.UUID, name string,
+) (*existingResource, error) {
+	const offeringType = waldurclient.OfferingTypeEnumOpenStackInstance
+	states := liveResourceStates
+	resp, err := waldur.MarketplaceResourcesList(ctx, &waldurclient.MarketplaceResourcesListParams{
+		ProjectUuid: &projectUuid,
+		NameExact:   &name,
+		State:       &states,
+	})
+	var resources []struct {
+		Uuid         *openapitypes.UUID          `json:"uuid"`
+		Name         *string                     `json:"name"`
+		State        *waldurclient.ResourceState `json:"state"`
+		OfferingType *string                     `json:"offering_type"`
+	}
+	if err := decodeRaw("list marketplace resources named "+name, resp, err, 200, &resources); err != nil {
+		return nil, err
+	}
+	var found []existingResource
+	for _, res := range resources {
+		// Filter again here: a server that ignores a query parameter must not make the
+		// controller adopt another resource.
+		if res.Uuid == nil || res.Name == nil || *res.Name != name ||
+			res.OfferingType == nil || *res.OfferingType != string(offeringType) ||
+			res.State == nil || !slices.Contains(liveResourceStates, *res.State) {
+			continue
+		}
+		found = append(found, existingResource{Uuid: res.Uuid.String(), State: *res.State})
+	}
+	switch len(found) {
+	case 0:
+		return nil, nil
+	case 1:
+		return &found[0], nil
+	default:
+		uuids := make([]string, len(found))
+		for i, f := range found {
+			uuids[i] = f.Uuid
+		}
+		return nil, errors.Wrapf(errAmbiguousResource, "%d live %s resources named %q in the project (%s): terminate the extra ones in Waldur",
+			len(found), offeringType, name, strings.Join(uuids, ", "))
+	}
+}
+
+// getProjectBySlug looks up a Waldur project by slug.
+func getProjectBySlug(ctx context.Context, waldur waldurclient.ClientWithResponses, slug string) (*waldurclient.Project, error) {
+	resp, err := waldur.ProjectsListWithResponse(ctx, &waldurclient.ProjectsListParams{Slug: &slug})
+	if err != nil {
+		return nil, errors.Wrap(err, "unable to list projects")
+	}
+	projects, err := decoded("list projects", resp, 200, resp.Body, resp.JSON200)
+	if err != nil {
+		return nil, err
+	}
+	if len(*projects) == 0 {
+		return nil, errors.Errorf("project with slug %q not found", slug)
+	}
+	return &(*projects)[0], nil
 }

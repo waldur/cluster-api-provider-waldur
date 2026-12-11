@@ -81,6 +81,9 @@ type WaldurMachineReconciler struct {
 	// CAPIVersion is the cluster.x-k8s.io API version used to read Machine and Cluster
 	// objects, detected at startup. Empty means v1beta1.
 	CAPIVersion CAPIAPIVersion
+	// APIReader reads from the API server without the manager's cache. It confirms that no
+	// VM was ordered yet right before ordering one (see getLatest). Nil falls back to Client.
+	APIReader client.Reader
 }
 
 func (r *WaldurMachineReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -155,6 +158,14 @@ func (r *WaldurMachineReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	base := waldurMachine.DeepCopy()
 
 	if waldurMachine.Status.MarketplaceResourceUuid == "" {
+		// Before ordering a VM, confirm without the cache that it was not ordered already.
+		waiting, err := r.vmOrderedSinceCache(ctx, req.NamespacedName)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if waiting {
+			return ctrl.Result{RequeueAfter: cacheCatchUpDelay}, nil
+		}
 		if err := r.createVM(ctx, machine, &waldurMachine, waldurCluster); err != nil {
 			if errors.Is(err, errBootstrapNotReady) {
 				return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
@@ -200,7 +211,13 @@ func (r *WaldurMachineReconciler) createVM(ctx context.Context, machine *capiMac
 
 	// Check the tenant before touching Vault: a SecretID minted (or an RKE2 token written)
 	// for an order that cannot be placed yet would stay valid until its TTL, one per retry.
-	if _, err := readyTenant(waldurMachine, waldurCluster); err != nil {
+	tenant, err := readyTenant(waldurMachine, waldurCluster)
+	if err != nil {
+		return err
+	}
+	// Also before Vault: a VM that was ordered but not recorded in the status (a failed
+	// status write, an uncertain order) is adopted, and gets no second VM or SecretID.
+	if adopted, err := r.adoptExistingVM(ctx, waldurMachine, tenant); err != nil || adopted {
 		return err
 	}
 
@@ -293,6 +310,46 @@ func (r *WaldurMachineReconciler) createVM(ctx context.Context, machine *capiMac
 	return nil
 }
 
+// vmOrderedSinceCache reports whether the API server records a VM order for the
+// WaldurMachine that the cached copy lacks.
+func (r *WaldurMachineReconciler) vmOrderedSinceCache(ctx context.Context, key types.NamespacedName) (bool, error) {
+	latest := &infrastructurev1beta2.WaldurMachine{}
+	if err := getLatest(ctx, r.APIReader, r.Client, key, latest); err != nil {
+		return false, errors.Wrap(err, "unable to read the latest WaldurMachine")
+	}
+	if latest.Status.MarketplaceResourceUuid == "" {
+		return false, nil
+	}
+	logf.FromContext(ctx).Info("The VM was already ordered, waiting for the cache to catch up",
+		"machine", key.Name, "marketplaceResource", latest.Status.MarketplaceResourceUuid)
+	return true, nil
+}
+
+// adoptExistingVM looks in the tenant's project for a live VM named after the
+// WaldurMachine, and records it in the status instead of ordering another. It reports
+// whether it adopted one.
+func (r *WaldurMachineReconciler) adoptExistingVM(
+	ctx context.Context, waldurMachine *infrastructurev1beta2.WaldurMachine, tenant infrastructurev1beta2.OpenStackTenant,
+) (bool, error) {
+	project, err := getProjectBySlug(ctx, r.Waldur, *tenant.ProjectSlug)
+	if err != nil {
+		return false, err
+	}
+	if project.Uuid == nil {
+		return false, errors.Errorf("project %q has no UUID", *tenant.ProjectSlug)
+	}
+	existing, err := findLiveVM(ctx, r.Waldur, *project.Uuid, waldurMachine.Name)
+	if err != nil || existing == nil {
+		return false, err
+	}
+	logf.FromContext(ctx).Info("Adopting the VM already ordered for this machine",
+		"machine", waldurMachine.Name, "marketplaceResource", existing.Uuid, "state", existing.State)
+	waldurMachine.Status.MarketplaceResourceUuid = existing.Uuid
+	waldurMachine.Status.MarketplaceResourceState = existing.State
+	waldurMachine.Status.State = waldurclient.CoreStatesCREATING
+	return true, nil
+}
+
 // buildOrderPayload resolves all Waldur API references (project, offering, flavor, image,
 // security groups, subnets, volume types) and assembles the marketplace order payload.
 // Extracted from createVM to keep cyclomatic complexity in check.
@@ -308,16 +365,9 @@ func (r *WaldurMachineReconciler) buildOrderPayload(
 		return waldurclient.MarketplaceOrdersCreateJSONRequestBody{}, err
 	}
 
-	projectResp, err := r.Waldur.ProjectsListWithResponse(ctx, &waldurclient.ProjectsListParams{Slug: tenant.ProjectSlug})
-	if err != nil {
-		return waldurclient.MarketplaceOrdersCreateJSONRequestBody{}, errors.Wrap(err, "unable to list projects")
-	}
-	projects, err := decoded("list projects", projectResp, 200, projectResp.Body, projectResp.JSON200)
+	project, err := getProjectBySlug(ctx, r.Waldur, *tenant.ProjectSlug)
 	if err != nil {
 		return waldurclient.MarketplaceOrdersCreateJSONRequestBody{}, err
-	}
-	if len(*projects) == 0 {
-		return waldurclient.MarketplaceOrdersCreateJSONRequestBody{}, errors.Errorf("project with slug %q not found", *tenant.ProjectSlug)
 	}
 
 	parentOffering, err := getOffering(ctx, r.Waldur, waldurMachine.Spec.OfferingSlug)
@@ -419,7 +469,7 @@ func (r *WaldurMachineReconciler) buildOrderPayload(
 	acceptingTermsOfService := true
 	payload := waldurclient.MarketplaceOrdersCreateJSONRequestBody{
 		Offering:                *offering.Url,
-		Project:                 *(*projects)[0].Url,
+		Project:                 *project.Url,
 		Attributes:              &attrs,
 		AcceptingTermsOfService: &acceptingTermsOfService,
 	}
