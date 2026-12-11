@@ -5,6 +5,8 @@ CAPI infrastructure Waldur Provider
 ## Description
 A [Cluster API](https://cluster-api.sigs.k8s.io/) infrastructure provider for [Waldur](https://waldur.com/), enabling declarative provisioning of Kubernetes clusters on Waldur-managed OpenStack infrastructure. The provider implements the CAPI v1beta2 contract and integrates with [Rancher Turtles](https://turtles.docs.rancher.com/) for multi-cluster lifecycle management. Optionally integrates with HashiCorp Vault to securely deliver RKE2 join tokens to nodes at boot without exposing credentials in Waldur's user-data store.
 
+See [docs/architecture.md](docs/architecture.md) for how the provider works: the resources it reconciles, what it orders in Waldur, and how nodes get their join credentials.
+
 ## Compatibility
 
 The provider works with CAPI core v1.10 to v1.15, which covers Rancher 2.13 to 2.15 (Turtles v0.25 to v0.27). It follows both the v1beta1 and the v1beta2 contract, and detects at startup which `cluster.x-k8s.io` API version to read. See the [compatibility matrix and constraints](docs/rancher-turtles.md#compatibility-matrix).
