@@ -357,9 +357,10 @@ func main() {
 	}
 
 	if err := (&controller.WaldurClusterReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-		Waldur: *waldur,
+		Client:    mgr.GetClient(),
+		Scheme:    mgr.GetScheme(),
+		Waldur:    *waldur,
+		APIReader: mgr.GetAPIReader(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "WaldurCluster")
 		os.Exit(1)
@@ -372,6 +373,7 @@ func main() {
 		BaseTemplate:      baseTemplate,
 		OperatorNamespace: operatorNamespace,
 		CAPIVersion:       capiVersion,
+		APIReader:         mgr.GetAPIReader(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "WaldurMachine")
 		os.Exit(1)

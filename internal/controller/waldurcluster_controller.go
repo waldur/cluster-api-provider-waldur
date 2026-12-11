@@ -51,6 +51,10 @@ type WaldurClusterReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
 	Waldur waldurclient.ClientWithResponses
+	// APIReader reads from the API server without the manager's cache. It confirms that no
+	// tenant was ordered yet right before ordering one (see getLatest). Nil falls back to
+	// Client.
+	APIReader client.Reader
 }
 
 func (r *WaldurClusterReconciler) getOrCreateProject(ctx context.Context, org *waldurclient.Customer, dcName string) (*waldurclient.Project, error) {
@@ -511,6 +515,17 @@ func (r *WaldurClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		tenants[k] = *v.DeepCopy()
 	}
 
+	// Before ordering a tenant, confirm without the cache that it was not ordered already.
+	// Unlike VMs, an existing tenant is not looked up in Waldur and adopted: clusters of one
+	// organisation whose datacenters share a name share the project, and so the tenant name.
+	waiting, err := r.tenantOrderedSinceCache(ctx, &waldurCluster)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if waiting {
+		return ctrl.Result{RequeueAfter: cacheCatchUpDelay}, nil
+	}
+
 	for _, dc := range waldurCluster.Spec.Datacenters {
 		if existing, ok := tenants[dc.OfferingSlug]; ok {
 			if err := r.refreshTenant(ctx, &existing); err != nil {
@@ -686,6 +701,35 @@ func (r *WaldurClusterReconciler) reconcileControlPlaneEndpoint(ctx context.Cont
 		return errors.Wrap(err, "unable to patch controlPlaneEndpoint")
 	}
 	return nil
+}
+
+// tenantOrderedSinceCache reports whether the API server records a tenant that the cached
+// WaldurCluster lacks. It reads without the cache only when a datacenter has no tenant in
+// the cached status, that is, only when the reconcile is about to order one.
+func (r *WaldurClusterReconciler) tenantOrderedSinceCache(
+	ctx context.Context, waldurCluster *infrastructurev1beta2.WaldurCluster,
+) (bool, error) {
+	var missing []string
+	for _, dc := range waldurCluster.Spec.Datacenters {
+		if _, ok := waldurCluster.Status.Tenants[dc.OfferingSlug]; !ok {
+			missing = append(missing, dc.OfferingSlug)
+		}
+	}
+	if len(missing) == 0 {
+		return false, nil
+	}
+	latest := &infrastructurev1beta2.WaldurCluster{}
+	if err := getLatest(ctx, r.APIReader, r.Client, client.ObjectKeyFromObject(waldurCluster), latest); err != nil {
+		return false, errors.Wrap(err, "unable to read the latest WaldurCluster")
+	}
+	for _, slug := range missing {
+		if _, recorded := latest.Status.Tenants[slug]; recorded {
+			logf.FromContext(ctx).Info("The tenant was already ordered, waiting for the cache to catch up",
+				"cluster", waldurCluster.Name, "offering", slug)
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // SetupWithManager sets up the controller with the Manager.
