@@ -1,6 +1,7 @@
 # Packaging and deploying to Rancher Turtles
 
 This document describes how to package the Waldur CAPI infrastructure provider and register it with [Rancher Turtles](https://turtles.docs.rancher.com/).
+For how the provider works internally, see [architecture.md](architecture.md).
 
 ---
 
