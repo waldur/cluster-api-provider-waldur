@@ -82,6 +82,25 @@ spec:
                   images; set a larger size for images that need more.
                 minimum: 10
                 type: integer
+              userDataTemplateRef:
+                description: |-
+                  UserDataTemplateRef points to a cloud-init template in a ConfigMap. When set, the VM's
+                  user data is rendered from it and takes priority over every other way the provider
+                  builds user data: the Rancher fields in vault-config-<cluster>, the base template
+                  (BASE_TEMPLATE_CONFIGMAP) and the bootstrap data. The template path needs Vault.
+                properties:
+                  key:
+                    description: Key of the entry in the ConfigMap's data.
+                    minLength: 1
+                    type: string
+                  name:
+                    description: Name of the ConfigMap, in the WaldurMachine's namespace.
+                    minLength: 1
+                    type: string
+                required:
+                - key
+                - name
+                type: object
               vsanDiskSize:
                 description: VsanDiskSize is the size in GB of the vSAN disk. Required
                   for storage nodes.
