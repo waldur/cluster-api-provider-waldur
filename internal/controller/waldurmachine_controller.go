@@ -224,7 +224,17 @@ func (r *WaldurMachineReconciler) createVM(ctx context.Context, machine *capiMac
 	var userData *string
 	var vaultSecretID, vaultRoleName string
 
-	if r.VaultClient != nil {
+	if waldurMachine.Spec.UserDataTemplateRef != nil {
+		// User data template: takes priority over every provider-level setting below, and
+		// needs no bootstrap data.
+		ud, sid, roleName, err := r.buildUserDataFromTemplate(ctx, machine, waldurMachine)
+		if err != nil {
+			return err
+		}
+		userData = &ud
+		vaultSecretID = sid
+		vaultRoleName = roleName
+	} else if r.VaultClient != nil {
 		vaultConfigSecret, err := r.readVaultConfigSecret(ctx, machine.ClusterName)
 		if err != nil {
 			return err
@@ -447,7 +457,6 @@ func (r *WaldurMachineReconciler) buildOrderPayload(
 		UserData:       userData,
 	}
 
-	log.Info("[DEV] instance cloud-init", "user-data", userData)
 	// Waldur requires a system volume size. The CRD defaults the field; the fallback
 	// covers objects created before that default existed.
 	systemSizeMiB := systemDiskSizeGB(waldurMachine.Spec) * 1024

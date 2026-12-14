@@ -65,6 +65,30 @@ type WaldurMachineSpec struct {
 	// +kubebuilder:validation:Minimum=100
 	// +optional
 	VsanDiskSize *int `json:"vsanDiskSize,omitempty"`
+
+	// UserDataTemplateRef points to a cloud-init template in a ConfigMap. When set, the VM's
+	// user data is rendered from it and takes priority over every other way the provider
+	// builds user data: the Rancher fields in vault-config-<cluster>, the base template
+	// (BASE_TEMPLATE_CONFIGMAP) and the bootstrap data. The template path needs Vault.
+	// +optional
+	UserDataTemplateRef *UserDataTemplateRef `json:"userDataTemplateRef,omitempty"`
+}
+
+// UserDataTemplateRef names one entry of a ConfigMap holding a cloud-init template.
+//
+// The template is a Go text/template with the delimiters <% and %>, so a template rendered
+// beforehand with Jinja2 or Helm keeps them, and a literal {{ in the cloud-init is left
+// alone. It can read .VaultRoleID, .VaultSecretID, .MachineName, .ClusterName, .Namespace
+// and .NodeType, and must use .VaultSecretID. range, template, block and define are not
+// allowed. Everything outside the delimiters is passed to the VM unchanged.
+type UserDataTemplateRef struct {
+	// Name of the ConfigMap, in the WaldurMachine's namespace.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+
+	// Key of the entry in the ConfigMap's data.
+	// +kubebuilder:validation:MinLength=1
+	Key string `json:"key"`
 }
 
 // WaldurMachineStatus defines the observed state of WaldurMachine.

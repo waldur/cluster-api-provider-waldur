@@ -73,7 +73,8 @@ flowchart LR
 ```
 
 Nodes can join a cluster in two ways, selected per cluster by the `vault-config-<cluster>`
-Secret (see [Node bootstrap paths](#node-bootstrap-paths)):
+Secret (see [Node bootstrap paths](#node-bootstrap-paths)), unless the machine brings its
+own cloud-init (see [User data template](#user-data-template)):
 
 - **Rancher agent:** a Rancher custom cluster. Rancher drives RKE2 on the node through
   `rancher-system-agent`, and no bootstrap provider is involved. The node needs only a
@@ -81,6 +82,10 @@ Secret (see [Node bootstrap paths](#node-bootstrap-paths)):
 - **RKE2 bootstrap:** the CAPI RKE2 bootstrap provider generates each node's cloud-init.
   The provider moves the RKE2 join token out of it into Vault, or passes it through as is
   when Vault isn't configured.
+
+A machine with `spec.userDataTemplateRef` instead gets its cloud-init from a template in a
+ConfigMap, prepared by another tool; the provider fills in only per-VM values such as the
+Vault SecretID.
 
 ## Resources
 
@@ -134,6 +139,7 @@ not read by the controller yet.
 | `spec.nodeType` | `controlplane`, `worker` or `storage`. Sets the Rancher roles on the Rancher-agent path, and marks the VM whose IP becomes the control plane endpoint |
 | `spec.flavor`, `spec.image` | Names resolved through the tenant's offering |
 | `spec.systemDiskSize`, `spec.dataDiskSize` | Volume sizes in GB |
+| `spec.userDataTemplateRef` | Optional ConfigMap entry the VM's cloud-init is rendered from; see [User data template](#user-data-template) |
 | `spec.providerID` | Set by the controller to `waldur://<vm-uuid>` once the VM is running |
 | `status.order`, `status.state`, `status.vmUuid` | The Waldur order and the VM it produced |
 
@@ -270,7 +276,9 @@ one port on each of the tenant's subnets.
 
 ```mermaid
 flowchart TD
-    s([createVM]):::prov --> v{"Vault configured<br/>in the controller?"}:::dec
+    s([createVM]):::prov --> t{"spec.userDataTemplateRef<br/>set?"}:::dec
+    t -- yes --> tp["<b>User data template</b><br/>Rendered from a ConfigMap entry.<br/>Needs Vault, no bootstrap data"]:::cfg
+    t -- no --> v{"Vault configured<br/>in the controller?"}:::dec
     v -- no --> plain["<b>Plain</b><br/>Bootstrap data passed verbatim.<br/>The RKE2 join token is stored in<br/>the VM's user_data in Waldur"]:::wait
     v -- yes --> sec["Read Secret vault-config-&lt;cluster&gt;<br/>in the provider namespace"]:::cfg
     sec --> rf{"Has rancher_url?"}:::dec
@@ -298,7 +306,8 @@ flowchart TD
 | `vault_secret_path` | — | KV path the controller writes the join token to |
 
 On both Vault paths the controller mints a **single-use SecretID** for each VM, and the
-node's cloud-init gets the RoleID and that SecretID as files.
+node's cloud-init gets the RoleID and that SecretID as files. The template path reads
+`role_name` and `role_id` from the same Secret and ignores the other keys.
 
 ### Rancher agent
 
@@ -411,6 +420,95 @@ Lists set by both the template and the bootstrap data are joined. Any other key 
 is an error, as is a template that writes one of the provider's own files: the controller
 refuses to start with such a template.
 
+## User data template
+
+A WaldurMachine (usually through its `WaldurMachineTemplate`) can point to a cloud-init
+template in a ConfigMap in its own namespace:
+
+```yaml
+apiVersion: infrastructure.cluster.waldur.com/v1beta2
+kind: WaldurMachineTemplate
+metadata:
+  name: my-cluster-controlplane
+spec:
+  template:
+    spec:
+      nodeType: controlplane
+      # offeringSlug, flavor, image, …
+      userDataTemplateRef:
+        name: my-cluster-user-data   # ConfigMap
+        key: server                  # entry in its data
+```
+
+When the field is set, it **takes priority over every other path**: the Rancher fields in
+`vault-config-<cluster>`, the base template and the bootstrap data are not used, and the
+machine does not wait for a bootstrap data Secret. Machines without it keep using the paths
+above, so both can be mixed in one cluster. The ConfigMap is read each time a VM is
+ordered, so an edited template applies to the next VM without a restart.
+
+The entry is a Go [`text/template`](https://pkg.go.dev/text/template) with the delimiters
+`<%` and `%>`. Everything outside them reaches the VM byte for byte: the provider does not
+parse or merge the YAML. A template rendered beforehand by Jinja2 (Ansible) or Helm keeps
+`<% %>` untouched, and a literal `{{ … }}` or shell `[[ … ]]` in the cloud-init is left
+alone. The template can read:
+
+| Value | Content |
+|---|---|
+| `.VaultRoleID` | `role_id` from `vault-config-<cluster>` |
+| `.VaultSecretID` | The single-use SecretID minted for this VM. **Required** |
+| `.MachineName` | The WaldurMachine's name, which is also the VM's name |
+| `.ClusterName` | The CAPI cluster's name |
+| `.Namespace` | The WaldurMachine's namespace |
+| `.NodeType` | `controlplane`, `worker` or `storage` |
+
+```yaml
+write_files:
+- path: /etc/vault/role-id
+  content: <% .VaultRoleID %>
+- path: /etc/vault/secret-id
+  content: <% .VaultSecretID %>
+runcmd:
+- /var/opt/scripts/rke-install.sh --<% if eq .NodeType "controlplane" %>etcd --controlplane<% else %>worker<% end %>
+```
+
+Only Go's built-in template functions are available, so a template cannot run commands or
+read files, and a reference to an unknown value is an error. Loops and sub-templates
+(`range`, `template`, `block`, `define`) are refused: they can do unbounded work without
+writing anything, which the size limit cannot stop. Values, `if`/`else`, `with` and
+comparisons cover what cloud-init needs, and keep the work in proportion to the template's
+length.
+
+```mermaid
+flowchart TD
+    s([createVM]):::prov --> vc{"Vault configured?"}:::dec
+    vc -- no --> f1([VaultNotConfigured]):::fail
+    vc -- yes --> cfg{"vault-config-&lt;cluster&gt;<br/>has role_name?"}:::dec
+    cfg -- no --> f0([VaultConfigIncomplete]):::fail
+    cfg -- yes --> cm{"ConfigMap entry<br/>exists?"}:::dec
+    cm -- no --> f2([TemplateNotFound]):::fail
+    cm -- yes --> chk{"Render with a placeholder SecretID:<br/>parses, uses .VaultSecretID,<br/>fits 64 KB base64,<br/>no empty role_id in use?"}:::dec
+    chk -- no --> f3([TemplateInvalid /<br/>UserDataTooLarge /<br/>VaultConfigIncomplete]):::fail
+    chk -- yes --> mint["Mint a single-use SecretID"]:::vault
+    mint --> render["Render with the SecretID"]:::prov
+    render --> order(["Order the VM<br/>(as on the other paths)"]):::ok
+
+    classDef prov fill:#1d4ed838,stroke:#1d4ed8,stroke-width:1.5px
+    classDef vault fill:#facc154d,stroke:#facc15,stroke-width:1.5px
+    classDef dec fill:#6d28d933,stroke:#6d28d9,stroke-width:1.5px
+    classDef ok fill:#15803d38,stroke:#15803d,stroke-width:1.5px
+    classDef fail fill:#b91c1c38,stroke:#b91c1c,stroke-width:1.5px
+    linkStyle default stroke-width:2px
+```
+
+Every check runs **before** the SecretID is minted, so a template that cannot be used
+leaves no SecretID behind, however often the machine is retried. The placeholder has the
+length of a real SecretID, so the size check is exact. Rendering stops as soon as the
+output passes the limit, so a loop in a template (`range` over a number) cannot make the
+controller run out of memory. `role_id` may be missing from `vault-config-<cluster>` only
+if the template does not use `.VaultRoleID`, for example because it has the RoleID baked in. The outcome is the condition
+`UserDataTemplateReady` on the WaldurMachine: true with reason `Rendered`, or false with
+one of the reasons above and a message naming the ConfigMap or Secret and the problem.
+
 ## Deletion
 
 Both kinds use finalizers, so Waldur resources are released before the objects disappear.
@@ -489,6 +587,12 @@ flowchart LR
   token to the uses the node needs (one login, one read).
 - **Revoked when unused.** If the VM order fails and certainly created nothing, the
   controller destroys the SecretID at once. Otherwise it expires with its TTL.
+- **No user data in the logs.** The controller never logs a VM's `user_data`, which holds
+  the SecretID.
+- **Template path: the template's job.** On the user data template path the provider
+  only fills in the RoleID and SecretID. Removing them from disk after use, and the
+  node's Vault login itself, are up to the template; the next point describes the
+  provider's own scripts on the other paths.
 - **Removed from disk.** The node deletes `/etc/vault/role-id` and `/etc/vault/secret-id`
   after the fetch, and `/etc/rancher-agent/config.yaml` after a successful agent install.
 - **Least privilege for the controller.** Its AppRole needs only to mint and destroy
@@ -503,4 +607,6 @@ flowchart LR
 - `spec.topology`, `spec.kubernetesVersion` and `WaldurMachine.spec.vsanDiskSize` are not
   used yet.
 - One tenant per offering per cluster: `status.tenants` is keyed by offering slug.
-- The base template and the controller settings are read at startup only.
+- The base template and the controller settings are read at startup only. A user data
+  template is read for each VM.
+- A user data template must come from a ConfigMap; Secrets and `binaryData` are not read.
