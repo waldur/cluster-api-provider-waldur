@@ -585,33 +585,18 @@ func (r *WaldurMachineReconciler) reconcileDelete(ctx context.Context, waldurMac
 		return ctrl.Result{}, nil
 	}
 
-	// Stop the VM before termination if it is still running.
+	// Stop the VM before termination if it is running.
 	if waldurMachine.Status.VmUuid != nil {
 		vmUUID, err := uuid.Parse(*waldurMachine.Status.VmUuid)
 		if err != nil {
 			return ctrl.Result{}, errors.Wrap(err, "invalid VM UUID")
 		}
-		instanceResp, err := r.Waldur.OpenstackInstancesRetrieveWithResponse(ctx, vmUUID, &waldurclient.OpenstackInstancesRetrieveParams{
-			Field: &[]waldurclient.OpenStackInstanceFieldEnum{
-				waldurclient.OpenStackInstanceFieldEnumRuntimeState,
-			},
-		})
+		stopping, err := stopVMBeforeTermination(ctx, r.Waldur, vmUUID)
 		if err != nil {
-			return ctrl.Result{}, errors.Wrap(err, "unable to retrieve VM runtime state")
+			return ctrl.Result{}, err
 		}
-		if instanceResp.JSON200 != nil && instanceResp.JSON200.RuntimeState != nil {
-			runtimeState := *instanceResp.JSON200.RuntimeState
-			if runtimeState != "SHUTOFF" && runtimeState != "ERROR" {
-				log.Info("Stopping VM before termination", "machine", waldurMachine.Name, "runtimeState", runtimeState)
-				stopResp, err := r.Waldur.OpenstackInstancesStopWithResponse(ctx, vmUUID)
-				if err != nil {
-					return ctrl.Result{}, errors.Wrap(err, "unable to stop VM")
-				}
-				if stopResp.StatusCode() >= 400 {
-					log.Info("Stop request returned non-OK status, will retry", "machine", waldurMachine.Name, "status", stopResp.StatusCode())
-				}
-				return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
-			}
+		if stopping {
+			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 		}
 	}
 
@@ -629,6 +614,57 @@ func (r *WaldurMachineReconciler) reconcileDelete(ctx context.Context, waldurMac
 		return ctrl.Result{}, errors.Wrap(err, "unable to patch status")
 	}
 	return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+}
+
+// stopVMBeforeTermination asks Waldur to stop a running VM, and reports whether the caller
+// should wait before terminating it. Waldur terminates only a VM that is OK or ERRED:
+//
+//   - OK and ACTIVE: stop it, and wait for the stop.
+//   - OK in any other runtime state, or ERRED (its creation failed, say): terminate it now.
+//   - Anything else, such as UPDATING while a stop runs: wait, without asking again.
+//
+// A stop Waldur refuses is not repeated, or the machine would never be deleted.
+func stopVMBeforeTermination(
+	ctx context.Context, waldur waldurclient.ClientWithResponses, vmUUID uuid.UUID,
+) (bool, error) {
+	log := logf.FromContext(ctx)
+	resp, err := waldur.OpenstackInstancesRetrieveWithResponse(ctx, vmUUID, &waldurclient.OpenstackInstancesRetrieveParams{
+		Field: &[]waldurclient.OpenStackInstanceFieldEnum{
+			waldurclient.OpenStackInstanceFieldEnumState,
+			waldurclient.OpenStackInstanceFieldEnumRuntimeState,
+		},
+	})
+	if err != nil {
+		return false, errors.Wrap(err, "unable to retrieve VM state")
+	}
+	vm := resp.JSON200
+	if vm == nil || vm.State == nil {
+		return false, nil
+	}
+	switch *vm.State {
+	case waldurclient.CoreStatesERRED:
+		return false, nil
+	case waldurclient.CoreStatesOK:
+		if vm.RuntimeState == nil || *vm.RuntimeState != "ACTIVE" {
+			return false, nil
+		}
+	default:
+		log.Info("Waiting for the VM to settle before termination", "vm", vmUUID, "state", *vm.State)
+		return true, nil
+	}
+	log.Info("Stopping VM before termination", "vm", vmUUID)
+	stopResp, err := waldur.OpenstackInstancesStopWithResponse(ctx, vmUUID)
+	if err != nil {
+		return false, errors.Wrap(err, "unable to stop VM")
+	}
+	if code := stopResp.StatusCode(); code >= 400 && code < 500 {
+		log.Info("Waldur refused to stop the VM; terminating it as it is", "vm", vmUUID, "status", code)
+		return false, nil
+	}
+	if stopResp.StatusCode() >= 500 {
+		log.Info("Stop request failed, will retry", "vm", vmUUID, "status", stopResp.StatusCode())
+	}
+	return true, nil
 }
 
 // readVaultConfigSecret fetches the vault-config-<clusterName> Secret from the operator namespace.
