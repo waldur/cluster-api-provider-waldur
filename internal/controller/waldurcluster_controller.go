@@ -180,7 +180,7 @@ func (r *WaldurClusterReconciler) submitTenantCreationOrder(ctx context.Context,
 func (r *WaldurClusterReconciler) refreshTenant(ctx context.Context, existing *infrastructurev1beta2.OpenStackTenant) error {
 	log := logf.FromContext(ctx)
 
-	if existing.Order != nil && !isOrderTerminal(existing.Order.State) {
+	if existing.Order != nil && orderMayChange(existing.Order) {
 		prevOrderState := existing.Order.State
 		if err := refreshOrder(ctx, r.Waldur, existing.Order); err != nil {
 			return errors.Wrap(err, "unable to refresh order")
@@ -400,6 +400,13 @@ func (r *WaldurClusterReconciler) reconcileDelete(ctx context.Context, waldurClu
 			continue
 		}
 
+		// Nothing left to terminate: the tenant's resource is already terminated in Waldur,
+		// for example after its creation order was rejected.
+		if resourceAlreadyTerminated(ctx, r.Waldur, tenant.MarketplaceResourceUuid) {
+			log.Info("Tenant resource already terminated in Waldur", "offering", offeringSlug)
+			continue
+		}
+
 		// The last termination order failed: wait before submitting another.
 		if wait := terminationRetryWait(tenant.Order, &tenant.TerminationFailures, &tenant.TerminationFailedAt,
 			time.Now()); wait > 0 {
@@ -584,6 +591,12 @@ func (r *WaldurClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if anyTenantPending(tenants) {
 		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
+	// A tenant whose creation order erred can be retried in Waldur: look again soon.
+	for _, t := range tenants {
+		if t.State != waldurclient.CoreStatesOK && isCreateOrderFailed(t.Order) && t.Order.State == waldurclient.OrderStateErred {
+			return ctrl.Result{RequeueAfter: erredCreateRecheck}, nil
+		}
+	}
 	return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
 }
 
@@ -605,12 +618,12 @@ func (r *WaldurClusterReconciler) setReadyCondition(waldurCluster *infrastructur
 			Message: "Waiting for tenants to be provisioned",
 		})
 		waldurCluster.Status.Initialization = &infrastructurev1beta2.WaldurClusterInitialization{Provisioned: new(false)}
-	case anyTenantErred(waldurCluster.Status.Tenants):
+	case len(tenantFailures(waldurCluster.Status.Tenants)) > 0:
 		meta.SetStatusCondition(&waldurCluster.Status.Conditions, metav1.Condition{
 			Type:    "Ready",
 			Status:  metav1.ConditionFalse,
 			Reason:  "ProvisioningFailed",
-			Message: "One or more tenants failed to provision",
+			Message: "Tenants failed to provision: " + strings.Join(tenantFailures(waldurCluster.Status.Tenants), "; "),
 		})
 		waldurCluster.Status.Initialization = &infrastructurev1beta2.WaldurClusterInitialization{Provisioned: new(false)}
 	default:
@@ -627,18 +640,28 @@ func (r *WaldurClusterReconciler) setReadyCondition(waldurCluster *infrastructur
 	waldurCluster.Status.Ready = *waldurCluster.Status.Initialization.Provisioned
 }
 
-func anyTenantErred(tenants map[string]infrastructurev1beta2.OpenStackTenant) bool {
-	for _, t := range tenants {
-		if t.State == waldurclient.CoreStatesERRED {
-			return true
+// tenantFailures describes the tenants that failed to provision, by offering: those that
+// are ERRED, and those whose creation order failed, which leaves no tenant at all.
+func tenantFailures(tenants map[string]infrastructurev1beta2.OpenStackTenant) []string {
+	var out []string
+	for slug, t := range tenants {
+		switch {
+		// A tenant that is OK is fine, whatever its order says: an erred order retried in
+		// Waldur creates the tenant, but the order is not read again once it has failed.
+		case t.State == waldurclient.CoreStatesOK:
+		case isCreateOrderFailed(t.Order):
+			out = append(out, fmt.Sprintf("%s (creation order %s is %s)", slug, t.Order.Uuid, t.Order.State))
+		case t.State == waldurclient.CoreStatesERRED:
+			out = append(out, slug+" (tenant is ERRED)")
 		}
 	}
-	return false
+	sort.Strings(out)
+	return out
 }
 
 func anyTenantPending(tenants map[string]infrastructurev1beta2.OpenStackTenant) bool {
 	for _, t := range tenants {
-		if t.State != waldurclient.CoreStatesOK && t.State != waldurclient.CoreStatesERRED {
+		if t.State != waldurclient.CoreStatesOK && t.State != waldurclient.CoreStatesERRED && !isCreateOrderFailed(t.Order) {
 			return true
 		}
 	}
