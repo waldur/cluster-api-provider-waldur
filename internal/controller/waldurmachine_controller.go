@@ -585,6 +585,22 @@ func (r *WaldurMachineReconciler) reconcileDelete(ctx context.Context, waldurMac
 		return ctrl.Result{}, nil
 	}
 
+	// The last termination order failed: wait before submitting another, longer after
+	// each failure, so a VM Waldur cannot delete does not get a new order every 15 s.
+	if wait := terminationRetryWait(waldurMachine.Status.Order, &waldurMachine.Status.TerminationFailures,
+		&waldurMachine.Status.TerminationFailedAt, time.Now()); wait > 0 {
+		msg := terminationFailedMessage(waldurMachine.Status.Order, waldurMachine.Status.TerminationFailures,
+			waldurMachine.Status.TerminationFailedAt)
+		log.Info("VM termination failed, waiting before retrying", "machine", waldurMachine.Name, "reason", msg)
+		meta.SetStatusCondition(&waldurMachine.Status.Conditions, metav1.Condition{
+			Type: "Deleting", Status: metav1.ConditionTrue, Reason: "TerminationFailed", Message: "The " + msg,
+		})
+		if err := r.Status().Patch(ctx, waldurMachine, client.MergeFrom(base)); err != nil {
+			return ctrl.Result{}, errors.Wrap(err, "unable to patch status")
+		}
+		return ctrl.Result{RequeueAfter: wait}, nil
+	}
+
 	// Stop the VM before termination if it is running.
 	if waldurMachine.Status.VmUuid != nil {
 		vmUUID, err := uuid.Parse(*waldurMachine.Status.VmUuid)
@@ -610,6 +626,11 @@ func (r *WaldurMachineReconciler) reconcileDelete(ctx context.Context, waldurMac
 	log.Info("VM termination order submitted", "machine", waldurMachine.Name, "order", order.Uuid)
 
 	waldurMachine.Status.Order = order
+	waldurMachine.Status.TerminationFailedAt = nil
+	meta.SetStatusCondition(&waldurMachine.Status.Conditions, metav1.Condition{
+		Type: "Deleting", Status: metav1.ConditionTrue, Reason: "Terminating",
+		Message: "Termination order " + order.Uuid + " submitted",
+	})
 	if err := r.Status().Patch(ctx, waldurMachine, client.MergeFrom(base)); err != nil {
 		return ctrl.Result{}, errors.Wrap(err, "unable to patch status")
 	}

@@ -239,6 +239,15 @@ type OpenStackTenant struct {
 	ProjectSlug *string `json:"projectSlug,omitempty"`
 	// Order is the currently executing or most recent Waldur order for this tenant.
 	Order *WaldurOrder `json:"order,omitempty"`
+
+	// TerminationFailures counts the termination orders that failed, were canceled or
+	// were rejected. Each failure lengthens the wait before the next order.
+	// +optional
+	TerminationFailures int32 `json:"terminationFailures,omitempty"`
+	// TerminationFailedAt is when the last termination order was first seen failed. It is
+	// cleared when a new termination order is submitted.
+	// +optional
+	TerminationFailedAt *metav1.Time `json:"terminationFailedAt,omitempty"`
 }
 
 func init() {

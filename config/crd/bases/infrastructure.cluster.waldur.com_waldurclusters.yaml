@@ -317,6 +317,18 @@ spec:
                     state:
                       description: CoreStates defines model for CoreStates.
                       type: string
+                    terminationFailedAt:
+                      description: |-
+                        TerminationFailedAt is when the last termination order was first seen failed. It is
+                        cleared when a new termination order is submitted.
+                      format: date-time
+                      type: string
+                    terminationFailures:
+                      description: |-
+                        TerminationFailures counts the termination orders that failed, were canceled or
+                        were rejected. Each failure lengthens the wait before the next order.
+                      format: int32
+                      type: integer
                     uuid:
                       type: string
                   type: object

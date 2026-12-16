@@ -19,16 +19,19 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	uuid "github.com/google/uuid"
 	openapitypes "github.com/oapi-codegen/runtime/types"
 	"github.com/pkg/errors"
 	infrastructurev1beta2 "github.com/waldur/cluster-api-provider-waldur/api/v1beta2"
 	waldurclient "github.com/waldur/go-client"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // statusCoder is the part of every generated Waldur response decoded needs.
@@ -350,9 +353,57 @@ func submitTerminationOrder(ctx context.Context, waldur waldurclient.ClientWithR
 
 // isOrderTerminal reports whether an order has reached a terminal state.
 func isOrderTerminal(state waldurclient.OrderState) bool {
-	return state == waldurclient.OrderStateDone ||
-		state == waldurclient.OrderStateErred ||
-		state == waldurclient.OrderStateCanceled
+	return state == waldurclient.OrderStateDone || isOrderFailed(state)
+}
+
+// isOrderFailed reports whether an order ended without doing its work.
+func isOrderFailed(state waldurclient.OrderState) bool {
+	return state == waldurclient.OrderStateErred ||
+		state == waldurclient.OrderStateCanceled ||
+		state == waldurclient.OrderStateRejected
+}
+
+// terminationBackoff is how long to wait before submitting another termination order
+// after the failures-th one failed.
+func terminationBackoff(failures int32) time.Duration {
+	switch {
+	case failures <= 1:
+		return time.Minute
+	case failures == 2:
+		return 5 * time.Minute
+	default:
+		return 30 * time.Minute
+	}
+}
+
+// terminationRetryWait records a failed termination order and returns how long to wait
+// before submitting another one; zero means submit now. failures and failedAt are the
+// owner's TerminationFailures and TerminationFailedAt: a failure is counted once, when
+// failedAt is first set, and failedAt is cleared when the next order is submitted.
+func terminationRetryWait(
+	order *infrastructurev1beta2.WaldurOrder, failures *int32, failedAt **metav1.Time, now time.Time,
+) time.Duration {
+	if order == nil || order.Type != waldurclient.RequestTypesTerminate || !isOrderFailed(order.State) {
+		return 0
+	}
+	if *failedAt == nil {
+		*failures++
+		*failedAt = &metav1.Time{Time: now}
+	}
+	if wait := (*failedAt).Add(terminationBackoff(*failures)).Sub(now); wait > 0 {
+		return wait
+	}
+	return 0
+}
+
+// terminationFailedMessage describes a failed termination order and when the next one is
+// submitted. The time is absolute, and comes from when the failure was first seen, so the
+// message stays the same for the whole wait: a message that changed with every reconcile
+// would change the status, and every status change triggers another reconcile.
+func terminationFailedMessage(order *infrastructurev1beta2.WaldurOrder, failures int32, failedAt *metav1.Time) string {
+	next := failedAt.Add(terminationBackoff(failures)).UTC().Format(time.RFC3339)
+	return fmt.Sprintf("termination order %s is %s (failure %d); the next one is submitted at %s",
+		order.Uuid, order.State, failures, next)
 }
 
 // liveResourceStates are the marketplace resource states of a resource that still exists

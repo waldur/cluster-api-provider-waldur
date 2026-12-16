@@ -19,6 +19,8 @@ package controller
 import (
 	"context"
 	"fmt"
+	"sort"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
@@ -376,6 +378,7 @@ func (r *WaldurClusterReconciler) reconcileDelete(ctx context.Context, waldurClu
 	}
 
 	allDone := true
+	var failed []string
 	for offeringSlug, tenant := range tenants {
 		// Nothing to clean up if the tenant was never actually provisioned
 		if tenant.MarketplaceResourceUuid == "" {
@@ -397,6 +400,17 @@ func (r *WaldurClusterReconciler) reconcileDelete(ctx context.Context, waldurClu
 			continue
 		}
 
+		// The last termination order failed: wait before submitting another.
+		if wait := terminationRetryWait(tenant.Order, &tenant.TerminationFailures, &tenant.TerminationFailedAt,
+			time.Now()); wait > 0 {
+			msg := terminationFailedMessage(tenant.Order, tenant.TerminationFailures, tenant.TerminationFailedAt)
+			log.Info("Tenant termination failed, waiting before retrying", "offering", offeringSlug, "reason", msg)
+			failed = append(failed, offeringSlug+": "+msg)
+			tenants[offeringSlug] = tenant
+			allDone = false
+			continue
+		}
+
 		// Submit the termination order
 		log.Info("Submitting tenant termination order", "offering", offeringSlug, "tenant", tenant.Name)
 		order, err := submitTerminationOrder(ctx, r.Waldur, tenant.MarketplaceResourceUuid)
@@ -409,11 +423,24 @@ func (r *WaldurClusterReconciler) reconcileDelete(ctx context.Context, waldurClu
 		log.Info("Tenant termination order submitted", "offering", offeringSlug, "tenant", tenant.Name, "order", order.Uuid)
 
 		tenant.Order = order
+		tenant.TerminationFailedAt = nil
 		tenants[offeringSlug] = tenant
 		allDone = false
 	}
 
 	waldurCluster.Status.Tenants = tenants
+	if len(failed) > 0 {
+		sort.Strings(failed)
+		meta.SetStatusCondition(&waldurCluster.Status.Conditions, metav1.Condition{
+			Type: "Deleting", Status: metav1.ConditionTrue, Reason: "TerminationFailed",
+			Message: "Tenant termination failed: " + strings.Join(failed, "; "),
+		})
+	} else if !allDone {
+		meta.SetStatusCondition(&waldurCluster.Status.Conditions, metav1.Condition{
+			Type: "Deleting", Status: metav1.ConditionTrue, Reason: "Terminating",
+			Message: "Terminating the tenants",
+		})
+	}
 	if err := r.Status().Patch(ctx, waldurCluster, client.MergeFrom(base)); err != nil {
 		return ctrl.Result{}, errors.Wrapf(err, "couldn't patch status for cluster %q", waldurCluster.Name)
 	}
