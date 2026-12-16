@@ -100,8 +100,12 @@ func TestTerminationRetryWait(t *testing.T) {
 	}
 }
 
-// terminateWaldur serves an erred VM and counts termination orders.
-type terminateWaldur struct{ submitted int }
+// terminateWaldur serves an erred VM and its marketplace resource, and counts termination
+// orders. resourceState is the resource's state, Erred unless set.
+type terminateWaldur struct {
+	submitted     int
+	resourceState string
+}
 
 func (f *terminateWaldur) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
@@ -109,6 +113,12 @@ func (f *terminateWaldur) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/terminate/"):
 		f.submitted++
 		_, _ = w.Write([]byte(`{"order_uuid":"` + backoffNewOrderUUID + `"}`))
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/marketplace-resources/"):
+		state := f.resourceState
+		if state == "" {
+			state = "Erred"
+		}
+		_, _ = w.Write([]byte(`{"state":"` + state + `"}`))
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/openstack-instances/"):
 		_, _ = w.Write([]byte(`{"state":"ERRED","runtime_state":""}`))
 	default:

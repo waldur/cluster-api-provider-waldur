@@ -32,6 +32,7 @@ import (
 	infrastructurev1beta2 "github.com/waldur/cluster-api-provider-waldur/api/v1beta2"
 	waldurclient "github.com/waldur/go-client"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 // statusCoder is the part of every generated Waldur response decoded needs.
@@ -361,6 +362,42 @@ func isOrderFailed(state waldurclient.OrderState) bool {
 	return state == waldurclient.OrderStateErred ||
 		state == waldurclient.OrderStateCanceled ||
 		state == waldurclient.OrderStateRejected
+}
+
+// isCreateOrderFailed reports whether order is a Create order that ended without creating
+// anything: erred, canceled or rejected. Such a resource will not appear on its own.
+func isCreateOrderFailed(order *infrastructurev1beta2.WaldurOrder) bool {
+	return order != nil && order.Type == waldurclient.RequestTypesCreate && isOrderFailed(order.State)
+}
+
+// orderMayChange reports whether an order is worth reading again: it is still in progress,
+// or it is an erred Create order, which a Waldur admin can retry (only erred orders can be
+// retried; rejected and canceled ones are final). Without reading it again, a retried
+// creation would be reported failed until its resource is up.
+func orderMayChange(order *infrastructurev1beta2.WaldurOrder) bool {
+	return !isOrderTerminal(order.State) ||
+		(order.Type == waldurclient.RequestTypesCreate && order.State == waldurclient.OrderStateErred)
+}
+
+// erredCreateRecheck and finalCreateRecheck are how often to look again at a resource whose
+// creation order failed: soon while the order is erred, which can be retried, and rarely
+// once it is final.
+const (
+	erredCreateRecheck = time.Minute
+	finalCreateRecheck = 5 * time.Minute
+)
+
+// resourceAlreadyTerminated reports whether Waldur already counts a marketplace resource as
+// terminated: a refused or canceled Create order leaves it so, and so does an erred one
+// that never reached the backend. Waldur terminates only OK or ERRED resources, so asking
+// again would be refused forever. A resource that cannot be read is not assumed gone.
+func resourceAlreadyTerminated(ctx context.Context, waldur waldurclient.ClientWithResponses, marketplaceResourceUuid string) bool {
+	resource, err := getMarketplaceResource(ctx, waldur, marketplaceResourceUuid)
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "Unable to read the resource before terminating it", "resource", marketplaceResourceUuid)
+		return false
+	}
+	return resource.State != nil && *resource.State == waldurclient.ResourceStateTerminated
 }
 
 // terminationBackoff is how long to wait before submitting another termination order

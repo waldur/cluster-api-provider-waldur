@@ -200,8 +200,16 @@ func (r *WaldurMachineReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, errors.Wrapf(err, "couldn't patch status for machine %q", waldurMachine.Name)
 	}
 
+	// A running VM, or one whose creation order failed, changes only when someone acts.
+	// An erred creation order can be retried, so it is looked at more often.
 	if waldurMachine.Status.State == waldurclient.CoreStatesOK {
 		return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
+	}
+	if isCreateOrderFailed(waldurMachine.Status.Order) {
+		if waldurMachine.Status.Order.State == waldurclient.OrderStateErred {
+			return ctrl.Result{RequeueAfter: erredCreateRecheck}, nil
+		}
+		return ctrl.Result{RequeueAfter: finalCreateRecheck}, nil
 	}
 	return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 }
@@ -488,7 +496,7 @@ func (r *WaldurMachineReconciler) buildOrderPayload(
 func (r *WaldurMachineReconciler) refreshVM(ctx context.Context, waldurMachine *infrastructurev1beta2.WaldurMachine) error {
 	log := logf.FromContext(ctx)
 
-	if waldurMachine.Status.Order != nil && !isOrderTerminal(waldurMachine.Status.Order.State) {
+	if waldurMachine.Status.Order != nil && orderMayChange(waldurMachine.Status.Order) {
 		prevOrderState := waldurMachine.Status.Order.State
 		if err := refreshOrder(ctx, r.Waldur, waldurMachine.Status.Order); err != nil {
 			return errors.Wrap(err, "unable to refresh order")
@@ -578,6 +586,17 @@ func (r *WaldurMachineReconciler) reconcileDelete(ctx context.Context, waldurMac
 		waldurMachine.Status.Order.Type == waldurclient.RequestTypesTerminate &&
 		waldurMachine.Status.Order.State == waldurclient.OrderStateDone {
 		log.Info("VM terminated, removing finalizer", "machine", waldurMachine.Name)
+		controllerutil.RemoveFinalizer(waldurMachine, machineFinalizer)
+		if err := r.Update(ctx, waldurMachine); err != nil {
+			return ctrl.Result{}, errors.Wrap(err, "unable to remove finalizer")
+		}
+		return ctrl.Result{}, nil
+	}
+
+	// Nothing left to terminate: the VM's resource is already terminated in Waldur, for
+	// example after its creation order was rejected.
+	if resourceAlreadyTerminated(ctx, r.Waldur, waldurMachine.Status.MarketplaceResourceUuid) {
+		log.Info("VM resource already terminated in Waldur, removing finalizer", "machine", waldurMachine.Name)
 		controllerutil.RemoveFinalizer(waldurMachine, machineFinalizer)
 		if err := r.Update(ctx, waldurMachine); err != nil {
 			return ctrl.Result{}, errors.Wrap(err, "unable to remove finalizer")
@@ -891,15 +910,25 @@ func (r *WaldurMachineReconciler) setMachineReadyCondition(waldurMachine *infras
 		waldurMachine.Status.Initialization.Provisioned != nil &&
 		*waldurMachine.Status.Initialization.Provisioned
 
-	switch waldurMachine.Status.State {
-	case waldurclient.CoreStatesOK:
+	order := waldurMachine.Status.Order
+	switch {
+	case waldurMachine.Status.State == waldurclient.CoreStatesOK:
 		meta.SetStatusCondition(&waldurMachine.Status.Conditions, metav1.Condition{
 			Type:    "Ready",
 			Status:  metav1.ConditionTrue,
 			Reason:  "Provisioned",
 			Message: "VM is running",
 		})
-	case waldurclient.CoreStatesERRED:
+	// A rejected or canceled order leaves no VM in any state: without this the machine
+	// would show as being provisioned forever.
+	case isCreateOrderFailed(order):
+		meta.SetStatusCondition(&waldurMachine.Status.Conditions, metav1.Condition{
+			Type:    "Ready",
+			Status:  metav1.ConditionFalse,
+			Reason:  "ProvisioningFailed",
+			Message: fmt.Sprintf("The VM's creation order %s is %s", order.Uuid, order.State),
+		})
+	case waldurMachine.Status.State == waldurclient.CoreStatesERRED:
 		meta.SetStatusCondition(&waldurMachine.Status.Conditions, metav1.Condition{
 			Type:    "Ready",
 			Status:  metav1.ConditionFalse,

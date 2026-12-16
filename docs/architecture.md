@@ -230,8 +230,16 @@ cluster. When it is empty, the controller takes the first `controlplane` WaldurM
 is `OK`, looks up its VM in Waldur and sets the endpoint to `<first internal IP>:6443`. A
 change to a WaldurMachine requeues its WaldurCluster for this reason.
 
-**Ready.** The WaldurCluster is ready when every tenant is `OK`. An erred tenant sets the
-condition to failed.
+**Ready.** The WaldurCluster is ready when every tenant is `OK`. A tenant that is `ERRED`,
+or whose creation order erred, was canceled or was rejected, sets the condition to
+`ProvisioningFailed`, naming the tenant and the order. Such a tenant no longer counts as
+pending, so the cluster is reconciled every 5 minutes instead of every 15 seconds. A
+WaldurMachine whose creation order failed the same way reports `ProvisioningFailed` with
+the order on its own `Ready` condition. Neither is ordered again automatically: to retry a
+machine, delete it and let CAPI create another. A tenant that is `OK` counts as provisioned
+whatever its order says. An erred creation order can be retried by a Waldur admin, so it
+is read again every minute: once retried, the machine or tenant is provisioning again.
+Rejected and canceled orders are final, and are looked at every 5 minutes.
 
 ## WaldurMachine: VMs
 
@@ -543,7 +551,9 @@ sequenceDiagram
 ```
 
 A WaldurMachine whose order was never placed, and a tenant that was never provisioned,
-have nothing to clean up and are released at once.
+have nothing to clean up and are released at once. So is one whose resource Waldur
+already reports as `Terminated`, as a rejected or canceled creation order leaves it: Waldur
+terminates only `OK` or `ERRED` resources, and would refuse a termination order forever.
 
 Waldur terminates a VM only in state `OK` or `ERRED`, and stops one only in state `OK`
 with runtime state `ACTIVE`. So the controller:
