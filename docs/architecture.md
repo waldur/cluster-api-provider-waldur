@@ -526,7 +526,7 @@ sequenceDiagram
     end
 
     Note over K,W: WaldurMachine deleted
-    C->>W: stop the VM if it is running
+    C->>W: stop the VM if it is OK and ACTIVE
     C->>W: termination order
     loop every 15 s
         C->>W: order state?
@@ -544,6 +544,16 @@ sequenceDiagram
 
 A WaldurMachine whose order was never placed, and a tenant that was never provisioned,
 have nothing to clean up and are released at once.
+
+Waldur terminates a VM only in state `OK` or `ERRED`, and stops one only in state `OK`
+with runtime state `ACTIVE`. So the controller:
+
+- stops a VM that is `OK` and `ACTIVE`, and waits while the stop runs (the VM is
+  `UPDATE_SCHEDULED`, then `UPDATING`, until it is `SHUTOFF`);
+- terminates at once a VM that is `ERRED`, such as one whose creation failed, or `OK` in
+  any other runtime state;
+- waits, without stopping, while the VM is in any other state;
+- terminates the VM as it is when Waldur refuses to stop it.
 
 ## Network requirements
 
