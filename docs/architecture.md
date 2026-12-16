@@ -555,6 +555,13 @@ with runtime state `ACTIVE`. So the controller:
 - waits, without stopping, while the VM is in any other state;
 - terminates the VM as it is when Waldur refuses to stop it.
 
+A termination order that errs, is canceled or is rejected is not repeated at once, for a
+VM or a tenant: the next one is submitted 1 minute after the failure is first seen, then
+5 minutes after the second failure and 30 minutes after each later one. The failures are
+counted in `terminationFailures` and timed by `terminationFailedAt` (on the WaldurMachine's
+status, or on the tenant in `status.tenants`), and a `Deleting` condition with reason
+`TerminationFailed` names the order, its state and when the next one goes out.
+
 ## Network requirements
 
 ```mermaid
