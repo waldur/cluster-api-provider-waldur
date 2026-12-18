@@ -68,7 +68,7 @@ type WaldurMachineSpec struct {
 
 	// UserDataTemplateRef points to a cloud-init template in a ConfigMap. When set, the VM's
 	// user data is rendered from it and takes priority over every other way the provider
-	// builds user data: the Rancher fields in vault-config-<cluster>, the base template
+	// builds user data: the Rancher fields in vault-config-<namespace>.<cluster>, the base template
 	// (BASE_TEMPLATE_CONFIGMAP) and the bootstrap data. The template path needs Vault.
 	// +optional
 	UserDataTemplateRef *UserDataTemplateRef `json:"userDataTemplateRef,omitempty"`

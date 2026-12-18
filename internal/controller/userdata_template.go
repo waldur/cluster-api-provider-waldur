@@ -71,7 +71,7 @@ const roleIDPlaceholder = "ROLEID-PLACEHOLDER-00000000000000000"
 
 // UserDataTemplateData is what a user data template can read.
 type UserDataTemplateData struct {
-	// VaultRoleID is role_id from vault-config-<cluster>.
+	// VaultRoleID is role_id from vault-config-<namespace>.<cluster>.
 	VaultRoleID string
 	// VaultSecretID is the single-use SecretID minted for this VM.
 	VaultSecretID string
@@ -229,7 +229,8 @@ func checkUserDataTemplate(tmpl *template.Template, data UserDataTemplateData) e
 	}
 	if noRoleID && strings.Contains(out, roleIDPlaceholder) {
 		return templateErrorf(userDataVaultConfigIncompleteReason,
-			"user data template %s uses .VaultRoleID, but vault-config-%s has no role_id", tmpl.Name(), data.ClusterName)
+			"user data template %s uses .VaultRoleID, but %s has no role_id",
+			tmpl.Name(), vaultConfigSecretName(data.Namespace, data.ClusterName))
 	}
 	return nil
 }
@@ -270,13 +271,14 @@ func (r *WaldurMachineReconciler) buildUserDataFromTemplate(
 		return "", "", "", templateErrorf(userDataVaultNotConfiguredReason,
 			"spec.userDataTemplateRef needs Vault, which the controller is not configured with")
 	}
-	vaultConfigSecret, err := r.readVaultConfigSecret(ctx, machine.ClusterName)
+	vaultConfigSecret, err := r.readVaultConfigSecret(ctx, waldurMachine, machine.ClusterName)
 	if err != nil {
 		return "", "", "", err
 	}
 	roleName = string(vaultConfigSecret.Data["role_name"])
 	if roleName == "" {
-		return "", "", "", templateErrorf(userDataVaultConfigIncompleteReason, "vault-config-%s has no role_name", machine.ClusterName)
+		return "", "", "", templateErrorf(userDataVaultConfigIncompleteReason, "%s has no role_name",
+			vaultConfigSecretName(waldurMachine.Namespace, machine.ClusterName))
 	}
 
 	tmpl, err := r.readUserDataTemplate(ctx, waldurMachine.Namespace, ref)

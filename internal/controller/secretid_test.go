@@ -77,7 +77,7 @@ func rancherTestObjects(state waldurclient.ResourceState) (
 
 func rancherVaultConfig() *corev1.Secret {
 	return &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "vault-config-c1", Namespace: "operator"},
+		ObjectMeta: metav1.ObjectMeta{Name: "vault-config-ns.c1", Namespace: "operator"},
 		Data: map[string][]byte{
 			"vault_addr":                []byte("http://vault.invalid:8200"),
 			"role_name":                 []byte("c1-role"),

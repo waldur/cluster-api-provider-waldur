@@ -174,7 +174,12 @@ func (r *WaldurMachineReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 				log.Info("Waiting for tenant", "machine", waldurMachine.Name, "reason", err.Error())
 				return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 			}
-			log.Error(err, "Unable to create VM", "machine", waldurMachine.Name)
+			// No early return: the status patch below records the VaultConfigReady condition.
+			if errors.Is(err, errVaultConfigNotFound) {
+				log.Info("Waiting for the vault-config Secret", "machine", waldurMachine.Name, "reason", err.Error())
+			} else {
+				log.Error(err, "Unable to create VM", "machine", waldurMachine.Name)
+			}
 		}
 	} else {
 		if err := r.refreshVM(ctx, &waldurMachine); err != nil {
@@ -243,7 +248,7 @@ func (r *WaldurMachineReconciler) createVM(ctx context.Context, machine *capiMac
 		vaultSecretID = sid
 		vaultRoleName = roleName
 	} else if r.VaultClient != nil {
-		vaultConfigSecret, err := r.readVaultConfigSecret(ctx, machine.ClusterName)
+		vaultConfigSecret, err := r.readVaultConfigSecret(ctx, waldurMachine, machine.ClusterName)
 		if err != nil {
 			return err
 		}
@@ -707,17 +712,51 @@ func stopVMBeforeTermination(
 	return true, nil
 }
 
-// readVaultConfigSecret fetches the vault-config-<clusterName> Secret from the operator namespace.
-func (r *WaldurMachineReconciler) readVaultConfigSecret(ctx context.Context, clusterName string) (*corev1.Secret, error) {
+// VaultConfigReadyCondition reports whether the WaldurMachine's cluster has its
+// vault-config Secret, on every path that reads it.
+const VaultConfigReadyCondition = "VaultConfigReady"
+
+// errVaultConfigNotFound marks a machine whose cluster has no vault-config Secret. Nothing
+// is minted for it; the reconcile looks again until the Secret exists.
+var errVaultConfigNotFound = errors.New("vault-config Secret not found")
+
+// vaultConfigSecretName is the name of the Secret, in the controller's namespace, that holds
+// the Vault settings of the cluster `cluster` in namespace `namespace`.
+//
+// A cluster's name is unique only within its namespace, so the name carries both: keyed by
+// the cluster's name alone, a cluster of the same name in another namespace would get the
+// first one's node AppRole. The dot keeps the key unambiguous: namespace names cannot
+// contain one, so the first dot always ends the namespace, whereas with a hyphen
+// "team-a" + "prod" and "team" + "a-prod" would share a Secret.
+func vaultConfigSecretName(namespace, cluster string) string {
+	return "vault-config-" + namespace + "." + cluster
+}
+
+// readVaultConfigSecret fetches the vault-config Secret of the machine's cluster from the
+// operator namespace, and reports the outcome in the VaultConfigReady condition.
+func (r *WaldurMachineReconciler) readVaultConfigSecret(
+	ctx context.Context, waldurMachine *infrastructurev1beta2.WaldurMachine, clusterName string,
+) (*corev1.Secret, error) {
+	secretName := vaultConfigSecretName(waldurMachine.Namespace, clusterName)
 	secret := &corev1.Secret{}
-	secretName := fmt.Sprintf("vault-config-%s", clusterName)
-	if err := r.Get(ctx, types.NamespacedName{
-		Namespace: r.OperatorNamespace,
-		Name:      secretName,
-	}, secret); err != nil {
+	err := r.Get(ctx, types.NamespacedName{Namespace: r.OperatorNamespace, Name: secretName}, secret)
+	switch {
+	case err == nil:
+		meta.SetStatusCondition(&waldurMachine.Status.Conditions, metav1.Condition{
+			Type: VaultConfigReadyCondition, Status: metav1.ConditionTrue, Reason: "Found",
+			Message: fmt.Sprintf("Using Secret %s/%s", r.OperatorNamespace, secretName),
+		})
+		return secret, nil
+	case apierrors.IsNotFound(err):
+		msg := fmt.Sprintf("Secret %s/%s, with the Vault settings of cluster %s/%s, does not exist",
+			r.OperatorNamespace, secretName, waldurMachine.Namespace, clusterName)
+		meta.SetStatusCondition(&waldurMachine.Status.Conditions, metav1.Condition{
+			Type: VaultConfigReadyCondition, Status: metav1.ConditionFalse, Reason: "NotFound", Message: msg,
+		})
+		return nil, errors.Wrap(errVaultConfigNotFound, msg)
+	default:
 		return nil, errors.Wrapf(err, "failed to fetch vault config secret %q", secretName)
 	}
-	return secret, nil
 }
 
 // hasRancherFields reports whether the vault-config Secret contains the Rancher-path fields,
@@ -938,6 +977,15 @@ func (r *WaldurMachineReconciler) setMachineReadyCondition(waldurMachine *infras
 			Status:  metav1.ConditionFalse,
 			Reason:  "ProvisioningFailed",
 			Message: "VM provisioning failed",
+		})
+	// No VM is ordered while the cluster's vault-config Secret is missing: say so, rather
+	// than that the VM is being provisioned.
+	case order == nil && meta.IsStatusConditionFalse(waldurMachine.Status.Conditions, VaultConfigReadyCondition):
+		meta.SetStatusCondition(&waldurMachine.Status.Conditions, metav1.Condition{
+			Type:    "Ready",
+			Status:  metav1.ConditionFalse,
+			Reason:  "VaultConfigNotFound",
+			Message: meta.FindStatusCondition(waldurMachine.Status.Conditions, VaultConfigReadyCondition).Message,
 		})
 	default:
 		meta.SetStatusCondition(&waldurMachine.Status.Conditions, metav1.Condition{
