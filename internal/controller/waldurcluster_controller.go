@@ -111,32 +111,14 @@ const (
 	systemDiskMB        = 20 * 1024
 )
 
+// calculateLimits returns the limits a new tenant is ordered with: the fixed reservation
+// plus the node groups in the spec. reconcileTenantLimits keeps them in line afterwards.
 func (r *WaldurClusterReconciler) calculateLimits(ctx context.Context, offering *waldurclient.PublicOfferingDetails, dc infrastructurev1beta2.DatacenterSpec) (map[string]float64, error) {
-	cores := 3*controllerNodeCores + lbNodeCores
-	ram := 3*controllerNodeRamMB + lbNodeRamMB
-	storage := (3 + 1) * systemDiskMB // controller + lb system disks
-
-	for _, ng := range dc.NodeGroups {
-		flavor, err := getFlavor(ctx, r.Waldur, offering, ng.Flavor)
-		if err != nil {
-			return nil, errors.Wrapf(err, "unable to get flavor %q", ng.Flavor)
-		}
-		cores += ng.Count * *flavor.Cores
-		ram += ng.Count * *flavor.Ram
-		storage += ng.Count * systemDiskMB
-		if ng.DataDiskSize != nil {
-			storage += ng.Count * *ng.DataDiskSize * 1024
-		}
-		if ng.VsanDiskSize != nil {
-			storage += ng.Count * *ng.VsanDiskSize * 1024
-		}
+	spec, err := nodeGroupQuota(dc, cachedFlavors(ctx, r.Waldur, offering))
+	if err != nil {
+		return nil, err
 	}
-
-	return map[string]float64{
-		"cores":   float64(cores),
-		"ram":     float64(ram),
-		"storage": float64(storage),
-	}, nil
+	return requestedLimits(nil, desiredTenantQuota(spec, quota{}).limits()), nil
 }
 
 func (r *WaldurClusterReconciler) submitTenantCreationOrder(ctx context.Context, offering *waldurclient.PublicOfferingDetails, project *waldurclient.Project, dc infrastructurev1beta2.DatacenterSpec) (*waldurclient.OrderDetails, error) {
@@ -206,6 +188,9 @@ func (r *WaldurClusterReconciler) refreshTenant(ctx context.Context, existing *i
 	}
 	if resource.State != nil {
 		existing.MarketplaceResourceState = *resource.State
+	}
+	if resource.Limits != nil {
+		existing.Limits = toInt64Limits(resource.Limits)
 	}
 
 	// scope is the URL of the backend OpenStack tenant.
@@ -530,14 +515,7 @@ func (r *WaldurClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// Wait for the CAPI core Cluster controller to set the ownerReference on WaldurCluster.
 	// Avoid util.GetOwnerCluster which fetches cluster.x-k8s.io/v1beta2 — not served by all
 	// API servers. The return value was unused beyond the nil check anyway.
-	ownerSet := false
-	for _, ref := range waldurCluster.OwnerReferences {
-		if ref.Kind == "Cluster" {
-			ownerSet = true
-			break
-		}
-	}
-	if !ownerSet {
+	if ownerClusterName(&waldurCluster) == "" {
 		log.Info("Waiting for Cluster Controller to set OwnerRef on WaldurCluster")
 		return ctrl.Result{}, nil
 	}
@@ -577,6 +555,10 @@ func (r *WaldurClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		tenants[dc.OfferingSlug] = *tenant
 	}
 
+	// Size each ready tenant for the cluster, and record which machines fit in it.
+	limitsResults := r.reconcileTenantLimits(ctx, &waldurCluster, tenants)
+	limitsUpdating := setTenantLimitsCondition(&waldurCluster, tenants, limitsResults)
+
 	waldurCluster.Status.Tenants = tenants
 	r.setReadyCondition(&waldurCluster)
 
@@ -588,7 +570,7 @@ func (r *WaldurClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		log.Error(err, "Unable to reconcile controlPlaneEndpoint", "cluster", waldurCluster.Name)
 	}
 
-	if anyTenantPending(tenants) {
+	if anyTenantPending(tenants) || limitsUpdating {
 		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
 	// A tenant whose creation order erred can be retried in Waldur: look again soon.
@@ -680,10 +662,33 @@ func (r *WaldurClusterReconciler) waldurMachineToCluster(ctx context.Context, ob
 	if clusterName == "" {
 		return nil
 	}
-	return []reconcile.Request{{NamespacedName: types.NamespacedName{
-		Name:      clusterName,
-		Namespace: wm.Namespace,
-	}}}
+	// The label names the CAPI Cluster, whose WaldurCluster may be named differently
+	// (ClusterClass adds a suffix, say): find the WaldurCluster the Cluster owns.
+	list := &infrastructurev1beta2.WaldurClusterList{}
+	if err := r.List(ctx, list, client.InNamespace(wm.Namespace)); err != nil {
+		logf.FromContext(ctx).Error(err, "Unable to list WaldurClusters for a WaldurMachine", "machine", wm.Name)
+		return nil
+	}
+	var requests []reconcile.Request
+	for i := range list.Items {
+		if ownerClusterName(&list.Items[i]) == clusterName {
+			requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{
+				Name: list.Items[i].Name, Namespace: wm.Namespace,
+			}})
+		}
+	}
+	return requests
+}
+
+// ownerClusterName is the name of the CAPI Cluster that owns a WaldurCluster, or "" while
+// it has none. It is what the cluster's machines carry in their cluster-name label.
+func ownerClusterName(waldurCluster *infrastructurev1beta2.WaldurCluster) string {
+	for _, ref := range waldurCluster.OwnerReferences {
+		if ref.Kind == "Cluster" {
+			return ref.Name
+		}
+	}
+	return ""
 }
 
 // reconcileControlPlaneEndpoint sets WaldurCluster.Spec.ControlPlaneEndpoint once
@@ -694,17 +699,14 @@ func (r *WaldurClusterReconciler) reconcileControlPlaneEndpoint(ctx context.Cont
 		return nil
 	}
 
-	machineList := &infrastructurev1beta2.WaldurMachineList{}
-	if err := r.List(ctx, machineList,
-		client.InNamespace(waldurCluster.Namespace),
-		client.MatchingLabels{clusterv1.ClusterNameLabel: waldurCluster.Name},
-	); err != nil {
-		return errors.Wrap(err, "unable to list WaldurMachines")
+	machines, err := listClusterMachines(ctx, r.Client, waldurCluster)
+	if err != nil {
+		return err
 	}
 
 	var firstCP *infrastructurev1beta2.WaldurMachine
-	for i := range machineList.Items {
-		m := &machineList.Items[i]
+	for i := range machines {
+		m := &machines[i]
 		if m.Spec.NodeType == infrastructurev1beta2.ControlPlaneNode &&
 			m.Status.State == waldurclient.CoreStatesOK &&
 			m.Status.MarketplaceResourceUuid != "" {

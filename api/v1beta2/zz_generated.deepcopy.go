@@ -91,6 +91,33 @@ func (in *OpenStackTenant) DeepCopyInto(out *OpenStackTenant) {
 		*out = new(WaldurOrder)
 		(*in).DeepCopyInto(*out)
 	}
+	if in.Limits != nil {
+		in, out := &in.Limits, &out.Limits
+		*out = make(map[string]int64, len(*in))
+		for key, val := range *in {
+			(*out)[key] = val
+		}
+	}
+	if in.DesiredLimits != nil {
+		in, out := &in.DesiredLimits, &out.DesiredLimits
+		*out = make(map[string]int64, len(*in))
+		for key, val := range *in {
+			(*out)[key] = val
+		}
+	}
+	if in.DesiredLimitsSince != nil {
+		in, out := &in.DesiredLimitsSince, &out.DesiredLimitsSince
+		*out = (*in).DeepCopy()
+	}
+	if in.LimitsUpdateFailedAt != nil {
+		in, out := &in.LimitsUpdateFailedAt, &out.LimitsUpdateFailedAt
+		*out = (*in).DeepCopy()
+	}
+	if in.LimitsCover != nil {
+		in, out := &in.LimitsCover, &out.LimitsCover
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	if in.TerminationFailedAt != nil {
 		in, out := &in.TerminationFailedAt, &out.TerminationFailedAt
 		*out = (*in).DeepCopy()
@@ -568,6 +595,13 @@ func (in *WaldurOrder) DeepCopyInto(out *WaldurOrder) {
 		in, out := &in.ResourceUuid, &out.ResourceUuid
 		*out = new(string)
 		**out = **in
+	}
+	if in.Limits != nil {
+		in, out := &in.Limits, &out.Limits
+		*out = make(map[string]int64, len(*in))
+		for key, val := range *in {
+			(*out)[key] = val
+		}
 	}
 }
 
