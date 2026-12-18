@@ -281,6 +281,42 @@ spec:
                   description: OpenStackTenant tracks the OpenStack tenant provisioned
                     for one offering.
                   properties:
+                    desiredLimits:
+                      additionalProperties:
+                        format: int64
+                        type: integer
+                      description: |-
+                        DesiredLimits are the limits the cluster needs: the node groups in the spec or the
+                        WaldurMachines that exist, whichever is larger, plus the fixed reservation.
+                      type: object
+                    desiredLimitsSince:
+                      description: |-
+                        DesiredLimitsSince is when DesiredLimits last changed. A shrink is requested only
+                        once they have been stable for a while.
+                      format: date-time
+                      type: string
+                    limits:
+                      additionalProperties:
+                        format: int64
+                        type: integer
+                      description: 'Limits are the tenant''s current limits in Waldur:
+                        cores, ram (MiB), storage (MiB).'
+                      type: object
+                    limitsCover:
+                      description: |-
+                        LimitsCover lists the WaldurMachines the current limits were computed for. A
+                        machine's VM is ordered only once the machine is listed here, so it never fails on
+                        the tenant's quota.
+                      items:
+                        type: string
+                      type: array
+                      x-kubernetes-list-type: set
+                    limitsUpdateFailedAt:
+                      description: |-
+                        LimitsUpdateFailedAt is when the last limits update was first seen failed, rejected
+                        or canceled. The same limits are requested again only some time after it.
+                      format: date-time
+                      type: string
                     marketplaceResourceState:
                       description: |-
                         MarketplaceResourceState is the lifecycle state of the marketplace resource
@@ -297,6 +333,14 @@ spec:
                       description: Order is the currently executing or most recent
                         Waldur order for this tenant.
                       properties:
+                        limits:
+                          additionalProperties:
+                            format: int64
+                            type: integer
+                          description: |-
+                            Limits are the limits an Update order requested, so a failed request is not
+                            repeated as is.
+                          type: object
                         marketplaceResourceUuid:
                           type: string
                         resourceUuid:

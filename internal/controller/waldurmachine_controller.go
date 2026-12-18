@@ -880,6 +880,10 @@ func readyTenant(
 		return tenant, errors.Wrapf(errTenantNotReady, "tenant for offering %q has no project slug", slug)
 	case tenant.Uuid == nil:
 		return tenant, errors.Wrapf(errTenantNotReady, "tenant for offering %q has no UUID yet", slug)
+	case !limitsCoverMachine(tenant, waldurMachine.Name):
+		return tenant, errors.Wrapf(errTenantNotReady,
+			"the limits of the tenant for offering %q do not cover this machine yet; "+
+				"the WaldurCluster's TenantLimitsReady condition says why", slug)
 	}
 	return tenant, nil
 }

@@ -199,6 +199,14 @@ spec:
                 description: Order is the currently executing or most recent Waldur
                   order for this VM.
                 properties:
+                  limits:
+                    additionalProperties:
+                      format: int64
+                      type: integer
+                    description: |-
+                      Limits are the limits an Update order requested, so a failed request is not
+                      repeated as is.
+                    type: object
                   marketplaceResourceUuid:
                     type: string
                   resourceUuid:

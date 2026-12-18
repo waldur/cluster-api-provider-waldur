@@ -124,9 +124,10 @@ All infrastructure kinds are in the `infrastructure.cluster.waldur.com/v1beta2` 
 | `spec.datacenters[].offeringSlug` | The Waldur OpenStack offering the tenant is ordered from. It also keys `status.tenants`, so it must be unique within a cluster |
 | `spec.datacenters[].name` | Part of the Waldur project name |
 | `spec.datacenters[].openstackInfrastructure.customerName` | The Waldur organization that owns the project |
-| `spec.datacenters[].nodeGroups[]` | Only to size the tenant quota (see below). Machines are created by CAPI, not from this list |
+| `spec.datacenters[].nodeGroups[]` | Only to size the tenant limits (see below). Machines are created by CAPI, not from this list |
 | `spec.controlPlaneEndpoint` | Set by the controller if empty (see below) |
-| `status.tenants` | Per offering slug: tenant UUID and state, Waldur project slug, the last order |
+| `status.tenants` | Per offering slug: tenant UUID and state, Waldur project slug, the last order, the current and desired limits, and the machines the limits cover |
+| owner `Cluster` | Its name finds the cluster's WaldurMachines (their `cluster.x-k8s.io/cluster-name` label), so the WaldurCluster may be named differently |
 
 `spec.kubernetesVersion`, `spec.topology` and `spec.securityRules` are part of the API but
 not read by the controller yet.
@@ -198,10 +199,11 @@ flowchart TD
     loop --> known{"Tenant in<br/>status?"}:::dec
     known -- yes --> refresh["Refresh order and tenant state"]:::waldur
     known -- no --> create["Find organization by name<br/>→ get or create project &lt;org-slug&gt;_&lt;dc-name&gt;<br/>→ order tenant with quota"]:::waldur
-    refresh --> status
-    create --> status["Patch status.tenants,<br/>set Ready condition"]:::prov
+    refresh --> limits["Size each OK tenant:<br/>update its limits if needed,<br/>record the machines they cover"]:::waldur
+    create --> status
+    limits --> status["Patch status.tenants,<br/>set Ready and TenantLimitsReady"]:::prov
     status --> cpe["Set controlPlaneEndpoint<br/>if still empty"]:::prov
-    cpe --> pending{"Any tenant<br/>pending?"}:::dec
+    cpe --> pending{"Any tenant pending<br/>or limits update<br/>in progress?"}:::dec
     pending -- yes --> r15([Requeue in 15 s]):::wait
     pending -- no --> r5([Requeue in 5 min]):::ok
 
@@ -216,7 +218,7 @@ flowchart TD
 ```
 
 **Tenant order.** The tenant is named `<offering-slug>-<project-name>` and gets the subnet
-`192.168.42.0/24` and the offering's first active plan. Its quota covers what the platform
+`192.168.42.0/24` and the offering's first active plan. Its limits cover what the platform
 adds to every cluster plus the node groups:
 
 | | Cores | RAM | Storage |
@@ -224,6 +226,122 @@ adds to every cluster plus the node groups:
 | 3 platform controller nodes | 3 × 4 | 3 × 8 GB | 3 × 20 GB |
 | 1 load balancer node | 2 | 4 GB | 20 GB |
 | Each node in `nodeGroups` | the flavor's cores | the flavor's RAM | 20 GB + `dataDiskSize` + `vsanDiskSize` |
+
+**Tenant limits.** The limits follow the cluster after the tenant is created. On each
+reconcile, for each tenant that is `OK`, the controller computes what the tenant needs: the
+platform reservation above, plus the node groups in the spec or the WaldurMachines going
+into that tenant, whichever is larger in each of cores, RAM and storage. A machine counts
+with its flavor, its system disk (`systemDiskSize`, default 10 GB) and its `dataDiskSize`,
+and keeps counting while it is being deleted, until its VM's termination order is done.
+
+- When the tenant's `cores`, `ram` or `storage` limit differs, the controller asks Waldur
+  for the new limits (`update_limits`), which places an `Update` order on the tenant. The
+  tenant's other limits, such as per-volume-type ones, are sent back unchanged.
+- Adding a machine therefore grows the tenant before its VM is ordered. Removing machines
+  shrinks it only once their VMs are gone, so the limits never drop below what exists.
+- The controller owns the tenant's `cores`, `ram` and `storage` limits: if someone raises
+  them in Waldur by hand, they are shrunk back to what the cluster needs once that has
+  been stable for 10 minutes.
+- A shrink waits until what the tenant needs has not changed for 10 minutes and every
+  machine has its VM ordered. Waldur puts a tenant in `Updating` as soon as an `Update`
+  order exists, and keeps it there until the order is approved and done; no VM is ordered
+  into it meanwhile, so an early shrink waiting for approval would hold back the next
+  machine. A grow is requested at once.
+- A WaldurMachine's VM is ordered only once the machine is listed in
+  `status.tenants[].limitsCover`: the machines the current limits fit. Until then the
+  machine waits with "the limits of the tenant ... do not cover this machine yet".
+- A machine whose flavor cannot be resolved (a typo, or a flavor not offered) is left out
+  while it has no VM: it is not sized for and not listed in `limitsCover`, and the other
+  machines go ahead. Once a machine has a VM, its flavor must be known, or the tenant
+  could be shrunk below it: the limits of that tenant are then left as they are.
+- An update that fails, or is rejected or canceled, is not requested again with the same
+  limits until 30 minutes after the controller first saw it fail
+  (`status.tenants[].limitsUpdateFailedAt`). A change in what the cluster needs is
+  requested at once.
+- The `TenantLimitsReady` condition is `True` when every tenant has its limits, and
+  `False` with reason `Updating`, `UpdateFailed`, `LimitsUnknown` (the flavor of a node
+  group or of a machine with a VM could not be resolved, say), `FlavorUnknown` (machines
+  left out as above, named in the message) or `WaitingForTenants` otherwise.
+
+The `Update` order goes through Waldur's usual approval. While it is pending, no new VM is
+ordered into the tenant, including machines that would fit; a shrink that is waiting for
+approval when the cluster grows again holds the new machines back until it is decided.
+Waldur offers no way to withdraw an OpenStack tenant's order.
+
+### Scaling up and down
+
+The two controllers meet in `status.tenants[].limitsCover`: the cluster controller sizes
+the tenant and lists the machines its limits fit, and the machine controller orders a VM
+only for a machine on that list. Every WaldurMachine event reconciles its WaldurCluster, so
+a new machine is sized for at once.
+
+```mermaid
+%%{init: {"themeCSS": ".actor-line { stroke: #64748b !important; stroke-width: 2px !important; stroke-dasharray: none !important; } .loopLine { stroke: #334155 !important; stroke-width: 2px !important; stroke-dasharray: 6 3 !important; } .labelBox { stroke: #334155 !important; stroke-width: 2px !important; }"}}%%
+sequenceDiagram
+    autonumber
+    box rgba(14,116,144,0.22) Management cluster
+        participant K as Kubernetes (CAPI)
+        participant M as Machine controller
+        participant C as Cluster controller
+    end
+    box rgba(194,65,12,0.22) Waldur
+        participant W as Waldur
+    end
+
+    Note over K,W: Scale up: a MachineDeployment's replicas go from n to n+1
+    K->>K: create Machine and WaldurMachine
+    M->>K: is the machine in limitsCover?
+    Note right of M: no: wait,<br/>check again<br/>every 15 s
+    K-->>C: WaldurMachine event
+    C->>C: desired = reservation + max(node groups, machines)
+    alt current limits already cover desired
+        C->>K: add the machine to limitsCover
+    else they do not
+        C->>W: update_limits (Update order on the tenant)
+        Note over W: tenant Updating,<br/>the order goes<br/>through approval
+        loop every 15 s
+            C->>W: order state, tenant limits?
+        end
+        C->>K: limits cover desired: add the machine to limitsCover
+    end
+    M->>K: is the machine in limitsCover?
+    Note right of M: yes
+    M->>W: VM creation order
+```
+
+```mermaid
+%%{init: {"themeCSS": ".actor-line { stroke: #64748b !important; stroke-width: 2px !important; stroke-dasharray: none !important; } .loopLine { stroke: #334155 !important; stroke-width: 2px !important; stroke-dasharray: 6 3 !important; } .labelBox { stroke: #334155 !important; stroke-width: 2px !important; }"}}%%
+sequenceDiagram
+    autonumber
+    box rgba(14,116,144,0.22) Management cluster
+        participant K as Kubernetes (CAPI)
+        participant M as Machine controller
+        participant C as Cluster controller
+    end
+    box rgba(194,65,12,0.22) Waldur
+        participant W as Waldur
+    end
+
+    Note over K,W: Scale down: a MachineDeployment's replicas go from n+1 to n
+    K->>K: delete Machine and WaldurMachine
+    M->>W: stop the VM if it is running, then termination order
+    Note over C: the machine<br/>still counts:<br/>its VM holds quota
+    loop every 15 s
+        M->>W: order state?
+    end
+    M->>K: termination done: remove the WaldurMachine finalizer
+    K-->>C: WaldurMachine event
+    C->>C: desired drops below the current limits
+    Note over C: shrink deferred until<br/>desired has not changed<br/>for 10 minutes and every<br/>machine has its VM ordered<br/>(TenantLimitsReady says so)
+    C->>W: update_limits with the lower limits (Update order)
+    loop every 15 s
+        C->>W: order state, tenant limits?
+    end
+    Note over C: TenantLimitsReady: Applied
+```
+
+The node is not drained before its VM is stopped: CAPI drains only through a
+`<cluster>-kubeconfig` Secret, which the provider does not create yet.
 
 **Control plane endpoint.** CAPI requires `spec.controlPlaneEndpoint` on the infrastructure
 cluster. When it is empty, the controller takes the first `controlplane` WaldurMachine that
@@ -634,6 +752,9 @@ flowchart LR
 - `spec.topology`, `spec.kubernetesVersion` and `WaldurMachine.spec.vsanDiskSize` are not
   used yet.
 - One tenant per offering per cluster: `status.tenants` is keyed by offering slug.
+- Tenant limits are sent as `cores`, `ram` and `storage`. On an offering in Waldur's dynamic
+  storage mode, storage is derived from per-volume-type limits instead, which the
+  controller does not set.
 - The base template and the controller settings are read at startup only. A user data
   template is read for each VM.
 - A user data template must come from a ConfigMap; Secrets and `binaryData` are not read.

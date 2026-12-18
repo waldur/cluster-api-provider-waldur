@@ -290,11 +290,45 @@ func getMarketplaceResource(ctx context.Context, waldur waldurclient.ClientWithR
 		State        *waldurclient.ResourceState `json:"state"`
 		Scope        *string                     `json:"scope"`
 		ResourceUuid *openapitypes.UUID          `json:"resource_uuid"`
+		Limits       *map[string]float64         `json:"limits"`
 	}
 	if err := decodeRaw("get marketplace resource", resp, err, 200, &resource); err != nil {
 		return nil, err
 	}
-	return &waldurclient.Resource{State: resource.State, Scope: resource.Scope, ResourceUuid: resource.ResourceUuid}, nil
+	return &waldurclient.Resource{
+		State: resource.State, Scope: resource.Scope, ResourceUuid: resource.ResourceUuid, Limits: resource.Limits,
+	}, nil
+}
+
+// submitLimitsUpdate asks Waldur to change a resource's limits, which creates an Update
+// order, and returns that order. limits must hold every limit of the resource: Waldur
+// replaces them as a whole.
+func submitLimitsUpdate(
+	ctx context.Context, waldur waldurclient.ClientWithResponses, marketplaceResourceUuid string, limits map[string]float64,
+) (*infrastructurev1beta2.WaldurOrder, error) {
+	resourceUuid, err := uuid.Parse(marketplaceResourceUuid)
+	if err != nil {
+		return nil, errors.Wrap(err, "unable to parse marketplace resource UUID")
+	}
+	comment := "Resized by the Cluster API provider for the cluster's nodes"
+	resp, err := waldur.MarketplaceResourcesUpdateLimitsWithResponse(ctx, resourceUuid,
+		waldurclient.MarketplaceResourcesUpdateLimitsJSONRequestBody{Limits: limits, RequestComment: &comment})
+	if err != nil {
+		return nil, errors.Wrap(err, "unable to submit limits update")
+	}
+	result, err := decoded("submit limits update", resp, 200, resp.Body, resp.JSON200)
+	if err != nil {
+		return nil, err
+	}
+	if result.OrderUuid == nil {
+		return nil, errors.New("limits update response missing order UUID")
+	}
+	return &infrastructurev1beta2.WaldurOrder{
+		Uuid:                    result.OrderUuid.String(),
+		Type:                    waldurclient.RequestTypesUpdate,
+		State:                   waldurclient.OrderStatePendingConsumer,
+		MarketplaceResourceUuid: marketplaceResourceUuid,
+	}, nil
 }
 
 // refreshOrder fetches the current state of a Waldur order and updates the in-memory record.

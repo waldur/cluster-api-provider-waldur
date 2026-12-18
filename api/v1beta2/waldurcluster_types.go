@@ -219,6 +219,10 @@ type WaldurOrder struct {
 	State                   waldurclient.OrderState   `json:"state,omitempty"`
 	MarketplaceResourceUuid string                    `json:"marketplaceResourceUuid,omitempty"`
 	ResourceUuid            *string                   `json:"resourceUuid,omitempty"`
+	// Limits are the limits an Update order requested, so a failed request is not
+	// repeated as is.
+	// +optional
+	Limits map[string]int64 `json:"limits,omitempty"`
 }
 
 // OpenStackTenant tracks the OpenStack tenant provisioned for one offering.
@@ -239,6 +243,27 @@ type OpenStackTenant struct {
 	ProjectSlug *string `json:"projectSlug,omitempty"`
 	// Order is the currently executing or most recent Waldur order for this tenant.
 	Order *WaldurOrder `json:"order,omitempty"`
+	// Limits are the tenant's current limits in Waldur: cores, ram (MiB), storage (MiB).
+	// +optional
+	Limits map[string]int64 `json:"limits,omitempty"`
+	// DesiredLimits are the limits the cluster needs: the node groups in the spec or the
+	// WaldurMachines that exist, whichever is larger, plus the fixed reservation.
+	// +optional
+	DesiredLimits map[string]int64 `json:"desiredLimits,omitempty"`
+	// DesiredLimitsSince is when DesiredLimits last changed. A shrink is requested only
+	// once they have been stable for a while.
+	// +optional
+	DesiredLimitsSince *metav1.Time `json:"desiredLimitsSince,omitempty"`
+	// LimitsUpdateFailedAt is when the last limits update was first seen failed, rejected
+	// or canceled. The same limits are requested again only some time after it.
+	// +optional
+	LimitsUpdateFailedAt *metav1.Time `json:"limitsUpdateFailedAt,omitempty"`
+	// LimitsCover lists the WaldurMachines the current limits were computed for. A
+	// machine's VM is ordered only once the machine is listed here, so it never fails on
+	// the tenant's quota.
+	// +listType=set
+	// +optional
+	LimitsCover []string `json:"limitsCover,omitempty"`
 
 	// TerminationFailures counts the termination orders that failed, were canceled or
 	// were rejected. Each failure lengthens the wait before the next order.

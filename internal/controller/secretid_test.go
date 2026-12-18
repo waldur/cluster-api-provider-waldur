@@ -68,6 +68,7 @@ func rancherTestObjects(state waldurclient.ResourceState) (
 				MarketplaceResourceState: state,
 				ProjectSlug:              &project,
 				Uuid:                     &tenantUUID,
+				LimitsCover:              []string{"m1"},
 			}},
 		},
 	}
@@ -155,6 +156,11 @@ func TestReadyTenant(t *testing.T) {
 	if _, err := readyTenant(wm, wc); err != nil {
 		t.Fatalf("OK tenant: %v", err)
 	}
+	wm.Name = "m2"
+	if _, err := readyTenant(wm, wc); !errors.Is(err, errTenantNotReady) {
+		t.Fatalf("machine the limits do not cover: got %v, want errTenantNotReady", err)
+	}
+	wm.Name = "m1"
 	wm.Spec.OfferingSlug = "unknown"
 	if _, err := readyTenant(wm, wc); !errors.Is(err, errTenantNotReady) {
 		t.Fatalf("missing tenant: got %v, want errTenantNotReady", err)
