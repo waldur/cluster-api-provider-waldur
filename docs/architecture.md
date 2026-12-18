@@ -72,7 +72,7 @@ flowchart LR
     linkStyle default stroke-width:2px
 ```
 
-Nodes can join a cluster in two ways, selected per cluster by the `vault-config-<cluster>`
+Nodes can join a cluster in two ways, selected per cluster by the `vault-config-<namespace>.<cluster>`
 Secret (see [Node bootstrap paths](#node-bootstrap-paths)), unless the machine brings its
 own cloud-init (see [User data template](#user-data-template)):
 
@@ -97,7 +97,7 @@ flowchart TB
     machine["Machine<br/>(cluster.x-k8s.io)"]:::k8s
     wm["WaldurMachine"]:::prov
     wmt["WaldurMachineTemplate"]:::prov
-    vc[/"Secret vault-config-&lt;cluster&gt;<br/>(provider namespace)"/]:::cfg
+    vc[/"Secret vault-config-&lt;namespace&gt;.&lt;cluster&gt;<br/>(provider namespace)"/]:::cfg
     bs[/"Bootstrap data Secret<br/>(RKE2 path only)"/]:::cfg
 
     cluster -- "infrastructureRef" --> wc
@@ -406,7 +406,7 @@ flowchart TD
     t -- yes --> tp["<b>User data template</b><br/>Rendered from a ConfigMap entry.<br/>Needs Vault, no bootstrap data"]:::cfg
     t -- no --> v{"Vault configured<br/>in the controller?"}:::dec
     v -- no --> plain["<b>Plain</b><br/>Bootstrap data passed verbatim.<br/>The RKE2 join token is stored in<br/>the VM's user_data in Waldur"]:::wait
-    v -- yes --> sec["Read Secret vault-config-&lt;cluster&gt;<br/>in the provider namespace"]:::cfg
+    v -- yes --> sec["Read Secret vault-config-&lt;namespace&gt;.&lt;cluster&gt;<br/>in the provider namespace"]:::cfg
     sec --> rf{"Has rancher_url?"}:::dec
     rf -- yes --> ra["<b>Rancher agent</b><br/>No bootstrap provider needed"]:::rancher
     rf -- no --> rke["<b>RKE2 bootstrap via Vault</b><br/>Waits for the bootstrap data Secret"]:::k8s
@@ -420,7 +420,20 @@ flowchart TD
     linkStyle default stroke-width:2px
 ```
 
-`vault-config-<cluster>` keys:
+**Naming.** The Secret lives in the provider's namespace and is named after the CAPI
+cluster's namespace and name: `vault-config-<namespace>.<cluster>`, e.g.
+`vault-config-team-a.prod` for cluster `prod` in namespace `team-a`. A cluster's name is
+unique only within its namespace, so a Secret keyed by the name alone would hand a cluster's
+node AppRole to a cluster of the same name in another namespace. The dot keeps the key
+unambiguous, since a namespace name cannot contain one.
+
+A machine whose cluster has no such Secret is refused before any SecretID is minted: its
+`VaultConfigReady` condition is false with reason `NotFound`, naming the Secret it needs,
+and so is `Ready`, with reason `VaultConfigNotFound` and the same message.
+It is `True` with reason `Found`, naming the Secret, once that exists; the machine is
+looked at again every 15 seconds.
+
+`vault-config-<namespace>.<cluster>` keys:
 
 | Key | Rancher agent | RKE2 via Vault |
 |---|---|---|
@@ -567,7 +580,7 @@ spec:
 ```
 
 When the field is set, it **takes priority over every other path**: the Rancher fields in
-`vault-config-<cluster>`, the base template and the bootstrap data are not used, and the
+`vault-config-<namespace>.<cluster>`, the base template and the bootstrap data are not used, and the
 machine does not wait for a bootstrap data Secret. Machines without it keep using the paths
 above, so both can be mixed in one cluster. The ConfigMap is read each time a VM is
 ordered, so an edited template applies to the next VM without a restart.
@@ -580,7 +593,7 @@ alone. The template can read:
 
 | Value | Content |
 |---|---|
-| `.VaultRoleID` | `role_id` from `vault-config-<cluster>` |
+| `.VaultRoleID` | `role_id` from `vault-config-<namespace>.<cluster>` |
 | `.VaultSecretID` | The single-use SecretID minted for this VM. **Required** |
 | `.MachineName` | The WaldurMachine's name, which is also the VM's name |
 | `.ClusterName` | The CAPI cluster's name |
@@ -608,7 +621,7 @@ length.
 flowchart TD
     s([createVM]):::prov --> vc{"Vault configured?"}:::dec
     vc -- no --> f1([VaultNotConfigured]):::fail
-    vc -- yes --> cfg{"vault-config-&lt;cluster&gt;<br/>has role_name?"}:::dec
+    vc -- yes --> cfg{"vault-config-&lt;namespace&gt;.&lt;cluster&gt;<br/>has role_name?"}:::dec
     cfg -- no --> f0([VaultConfigIncomplete]):::fail
     cfg -- yes --> cm{"ConfigMap entry<br/>exists?"}:::dec
     cm -- no --> f2([TemplateNotFound]):::fail
@@ -630,7 +643,7 @@ Every check runs **before** the SecretID is minted, so a template that cannot be
 leaves no SecretID behind, however often the machine is retried. The placeholder has the
 length of a real SecretID, so the size check is exact. Rendering stops as soon as the
 output passes the limit, so a loop in a template (`range` over a number) cannot make the
-controller run out of memory. `role_id` may be missing from `vault-config-<cluster>` only
+controller run out of memory. `role_id` may be missing from `vault-config-<namespace>.<cluster>` only
 if the template does not use `.VaultRoleID`, for example because it has the RoleID baked in. The outcome is the condition
 `UserDataTemplateReady` on the WaldurMachine: true with reason `Rendered`, or false with
 one of the reasons above and a message naming the ConfigMap or Secret and the problem.
@@ -720,7 +733,7 @@ flowchart LR
 - The nodes reach Vault and Rancher from the **tenant's public egress address**, not from
   the management cluster's. An allowlist in front of Vault or Rancher (for example an
   ingress IP allowlist) must include it, or the node's Vault login fails with HTTP 403.
-- `vault_addr` in `vault-config-<cluster>` is the address the nodes use, so it can differ
+- `vault_addr` in `vault-config-<namespace>.<cluster>` is the address the nodes use, so it can differ
   from the controller's `VAULT_ADDR`.
 
 ## Security properties
@@ -740,6 +753,10 @@ flowchart LR
   provider's own scripts on the other paths.
 - **Removed from disk.** The node deletes `/etc/vault/role-id` and `/etc/vault/secret-id`
   after the fetch, and `/etc/rancher-agent/config.yaml` after a successful agent install.
+- **Clusters are told apart by namespace.** A machine gets a SecretID only on the node role
+  in the Secret named after its own cluster's namespace and name. A cluster created in another
+  namespace under the same name has no Secret until an operator writes one in the provider's
+  namespace, which tenants of the management cluster cannot.
 - **Least privilege for the controller.** Its AppRole needs only to mint and destroy
   SecretIDs on the node roles and, on the RKE2 path, to write join tokens. It never reads
   the Rancher registration token.

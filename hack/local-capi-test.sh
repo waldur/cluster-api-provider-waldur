@@ -197,13 +197,13 @@ EOF
 
   # The provider reads these from its own namespace (POD_NAMESPACE).
   apply_secret waldur-vault-approle "role_id=${ctrl_role_id}" "secret_id=${ctrl_secret_id}"
-  apply_secret "vault-config-${NAME}" \
+  apply_secret "vault-config-${NAMESPACE}.${NAME}" \
     "vault_addr=http://${VAULT_CONTAINER}:8200" \
     "role_name=${CLUSTER_ROLE}" \
     "role_id=${node_role_id}" \
     "rancher_url=${RANCHER_URL}" \
     "rancher_vault_secret_path=${TOKEN_API_PATH}"
-  log "Created Secrets waldur-vault-approle and vault-config-${NAME} in ${NAMESPACE}"
+  log "Created Secrets waldur-vault-approle and vault-config-${NAMESPACE}.${NAME} in ${NAMESPACE}"
 }
 
 # ---- steps ------------------------------------------------------------------------------
